@@ -1,5 +1,5 @@
 // Each prefix stores text bytes in the low half and long-name bytes in
-// the high half. At most 65535 functions of 4096 bytes cannot carry.
+// the high half. At most 65535 functions of 32768 bytes cannot carry.
 #include <cub/device/device_scan.cuh>
 using Prefix = unsigned long long;
 __global__ void measure(const Code* code, const unsigned* offsets, Prefix* sizes, unsigned n) {
@@ -9,7 +9,7 @@ __global__ void measure(const Code* code, const unsigned* offsets, Prefix* sizes
     const unsigned bytes=offsets[i+1]-offsets[i];
     const unsigned len=code[i].size;
     sizes[i]=(bytes>9 ? Prefix(bytes)<<32 : 0) |
-        (len<=sizeof(code[i].data) ? (len+15)&~15u : 0);
+        (len<=code[i].capacity ? (len+15)&~15u : 0);
 }
 __device__ void put_word(uint8_t* dst, unsigned v) {
     for (int i=0;i<4;i++) dst[i]=uint8_t(v>>(8*i));
@@ -21,7 +21,7 @@ __global__ void assemble(const Code* code, const unsigned* offsets, const uint8_
     const unsigned start=unsigned(pos[i]), end=unsigned(pos[i+1]);
     const unsigned len=code[i].size;
     for (unsigned k=lane;k<end-start;k+=blockDim.x)
-        image[start+k]=k<len ? code[i].data[k] : 0xcc;
+        image[start+k]=k<len ? code[i].dst[k] : 0xcc;
     auto symbols=image+unsigned(pos[n]);
     auto strings=symbols+18*n;
     auto sym=symbols+18*i;
@@ -59,7 +59,7 @@ static bool layout(const Code* code, const std::vector<unsigned>& offsets,
         !scratch.alloc(temp) ||
         !ok(cub::DeviceScan::ExclusiveSum(scratch.p,temp,pos.p,pos.p,n+1)) ||
         !ok(cudaMemcpy(&total,pos.p+n,sizeof(total),cudaMemcpyDeviceToHost))) return false;
-    if (unsigned(total)>4096*n || (total>>32)>names.size()) return false;
+    if (unsigned(total)>code_limit*n || (total>>32)>names.size()) return false;
     out.resize(unsigned(total)+18*n+4+unsigned(total>>32));
     if (!image.alloc(out.size())) return false;
     assemble<<<n,128>>>(code,index.p,src.p,pos.p,image.p,n);

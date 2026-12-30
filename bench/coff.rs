@@ -79,6 +79,17 @@ fn spill_records() {
                 assert_eq!(xdata[20..24], 1u32.to_le_bytes());
             }
         }
+        // Large functions still need a matching end address in .pdata.
+        for len in [4097, 32768, 32769] {
+            let out = tables(device, &[len, 1, 0, 0, 1, 0, 0, 0, len, large, 0, 0]);
+            if len > 32768 {
+                assert_eq!(out.status.code(), Some(5));
+                assert!(out.stdout.is_empty());
+            } else {
+                assert!(out.status.success());
+                assert_eq!(out.stdout[148..152], len.to_le_bytes());
+            }
+        }
         let wide = 1 << 30;
         let frame = tables(device, &[16, 1, 0, 0, 1, 0, 0, 0, 16, wide, 0, 0]);
         assert!(frame.status.success());

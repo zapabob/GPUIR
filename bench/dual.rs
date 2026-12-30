@@ -31,7 +31,7 @@ fn check(dir: &Path, uuid: &str, name: &str, arch: &str) -> Result<()> {
         ("checked", "checked", 3),
         ("integer_checks", "integer_checks", 8),
         ("wide", "wide", 48),
-        ("wide_flow", "wide_flow", 1),
+        ("wide_flow", "wide_flow", 2),
         ("callbacks", "callbacks", 7),
         ("guards", "guards", 6),
         ("futures", "futures", 8),
@@ -134,6 +134,8 @@ fn check(dir: &Path, uuid: &str, name: &str, arch: &str) -> Result<()> {
             })
             || (case == "wide_flow" && !log.lines().any(|s| s.strip_prefix("GPUIR CUDA wide_max_ops=")
                 .and_then(|n| n.parse::<usize>().ok()).is_some_and(|n| (49..=512).contains(&n))))
+            || (case == "wide_flow" && !log.lines().any(|s| s.strip_prefix("GPUIR CUDA extended_bytes=")
+                .and_then(|n| n.parse::<usize>().ok()).is_some_and(|n| (4097..=32768).contains(&n))))
             || (case == "spills" && !log.lines().any(|s| s == "GPUIR CUDA spills=5"))
             || log.contains("LLVM")
             || log.contains("gpucc")

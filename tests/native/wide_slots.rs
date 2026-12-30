@@ -105,6 +105,47 @@ fn long_stream(uuid: &str) {
     }
 }
 
+fn byte_boundaries(uuid: &str) {
+    // The final add and frame take 61 bytes. Each dead signed division
+    // contributes 127 bytes and each additional dead add contributes 29.
+    for (bytes, divisions, adds) in [
+        (4095, 24, 34),
+        (4096, 3, 126),
+        (4097, 11, 91),
+        (32767, 242, 68),
+        (32768, 250, 33),
+        (32769, 229, 125),
+    ] {
+        let n = divisions + adds + 1;
+        let mut words = vec![0xc0000001, 8, n, 2, 0, 0];
+        for i in 0..n {
+            words.extend([
+                if i < divisions { 12 } else { 1 },
+                0,
+                1,
+                2,
+                0,
+                0,
+                0,
+                0,
+                0,
+                0,
+                0,
+                0,
+            ]);
+        }
+        let output = invoke(uuid, words, if bytes > 32768 { 3 } else { 0 });
+        if bytes <= 32768 {
+            assert_eq!(output.len(), bytes + 8);
+            assert_eq!(output[..4], (bytes as u32).to_le_bytes());
+            assert_eq!(
+                &output[bytes - 1..bytes + 4],
+                &[0x48, 0x83, 0xc4, 120, 0xc3]
+            );
+        }
+    }
+}
+
 fn main() {
     let devices = Command::new("nvidia-smi")
         .args(["--query-gpu=uuid,name", "--format=csv,noheader"])
@@ -140,9 +181,10 @@ fn main() {
         generate(uuid, &[[1, 0, 1, 2]; 48], 0);
         generate(uuid, &[[1, 0, 1, 2]; 49], 0);
         long_stream(uuid);
-        // Signed division expands far enough to overflow the 4 KiB code buffer
-        // even though the request is within the instruction count limit.
-        generate(uuid, &[[12, 0, 1, 2]; 48], 3);
+        byte_boundaries(uuid);
+        // Long division sequences use the second pass and still have a hard limit.
+        generate(uuid, &[[12, 0, 1, 2]; 48], 0);
+        generate(uuid, &[[12, 0, 1, 2]; 512], 3);
         let branch = [27, 0, 1, 255, 1, 3];
         let assign = [1, 0, 1, 2, 0, 0];
         let jump = [26, 0, 255, 255, 4, 0];

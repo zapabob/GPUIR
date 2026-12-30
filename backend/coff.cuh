@@ -115,7 +115,7 @@ static bool finish_coff(unsigned n) {
         const unsigned scopes=f[2]&0x3fffffffu;
         if ((f[2]>>30)==3 || ((f[2]>>30)==1 && scopes)) return false;
         spills|=(f[2]>>31)|((f[2]>>29)&2);
-        if (f[0]>=n || !f[1] || f[1]>4096 || scopes>48 || f[3]!=handlers || f[4]!=ranges) return false;
+        if (f[0]>=n || !f[1] || f[1]>code_limit || scopes>48 || f[3]!=handlers || f[4]!=ranges) return false;
         handlers+=scopes!=0;
         ranges+=scopes;
     }

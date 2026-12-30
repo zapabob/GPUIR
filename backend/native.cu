@@ -12,6 +12,9 @@ struct Plan { uint32_t kind, a, b, c, op; };
 constexpr unsigned scalar_labels=128;
 constexpr unsigned instruction_limit=512;
 constexpr unsigned site_limit=48;
+constexpr unsigned code_limit=32768;
+// Batch size is at most 65535. The sum also fits the signed COFF text limit.
+static_assert(65535ULL*code_limit<=0x7fffffff && code_limit<=UINT16_MAX);
 // Keep the shadow, register save and guard areas at their existing offsets.
 constexpr unsigned spill_frame=120+8*(64-12);
 constexpr unsigned wide_frame=120+16*(64-7);
@@ -25,10 +28,12 @@ struct Code {
         uint8_t data[4096];
         Live live[instruction_limit];
     };
+    uint8_t* dst;
+    unsigned capacity, start;
     unsigned site_count;
     unsigned sites[site_limit];
     __device__ void byte(unsigned v) {
-        if (size < sizeof(data)) data[size] = static_cast<uint8_t>(v);
+        if (size < capacity) dst[size] = static_cast<uint8_t>(v);
         ++size;
     }
     template<class... T> __device__ void emit(T... values) { (byte(values), ...); }
@@ -127,10 +132,14 @@ struct Code {
         emit(0x44,0x89,0x09,0x89,0x02,0x44,p.op,0xc8,0xc3);
     }
 };
-__global__ void generate(const Plan* plans, Code* results, unsigned n,unsigned* stream) {
+__global__ void generate(const Plan* plans, Code* results, unsigned n,unsigned* stream,unsigned* needed,uint8_t* arena) {
     unsigned i=blockIdx.x*blockDim.x+threadIdx.x;
     if (i>=n) return;
     Code& code=results[i];
+    if (arena && code.size<=sizeof(code.data)) return;
+    code.capacity=arena?code.size:sizeof(code.data);
+    code.dst=arena?arena+code.start:code.data;
+    code.site_count=0;
     code.size=0;
     if (plans[i].kind==8) {
         Plan p=plans[i];
@@ -149,10 +158,11 @@ __global__ void generate(const Plan* plans, Code* results, unsigned n,unsigned* 
     else if (plans[i].kind==6) {
         auto instructions=stream+plans[i].op;
         // Reuse the instruction indices as byte offsets during the two output passes.
-        unsigned labels[scalar_labels];
+        unsigned labels[scalar_labels]={};
         code.live[0]=0;
-        bool spilled=false;
-        if (allocate_slots(plans[i],instructions,labels,code.live,spilled))
+        // The first pass rewrites the stream in place with physical slots.
+        bool spilled=arena && code.frame==spill_frame;
+        if (arena || allocate_slots(plans[i],instructions,labels,code.live,spilled))
             code.scalar(plans[i],instructions,labels,spilled);
     }
     else if (plans[i].kind==5) {
@@ -166,6 +176,10 @@ __global__ void generate(const Plan* plans, Code* results, unsigned n,unsigned* 
     else if (plans[i].kind==4) code.choice(plans[i]);
     else if (plans[i].kind==3) code.pair(plans[i]);
     else code.sum(plans[i]);
+    if (arena) {
+        if (code.size!=code.capacity) code.size=0;
+    } else if (code.size>code_limit) code.size=0;
+    else if (code.size>sizeof(code.data)) code.start=atomicAdd(needed,code.size);
 }
 static bool ok(cudaError_t status) {
     if (status==cudaSuccess) return true;
@@ -292,16 +306,32 @@ int main() {
     Plan* plans=nullptr;
     Code* results=nullptr;
     if (!ok(cudaMalloc(&plans,n*sizeof(Plan)))) return 2;
-    bool good=ok(cudaMalloc(&results,n*sizeof(Code))) &&
+    DeviceBuffer<uint8_t> arena;
+    std::vector<uint8_t> extra;
+    const size_t allocation=n*sizeof(Code)+sizeof(unsigned);
+    bool good=ok(cudaMalloc(&results,allocation)) &&
         ok(cudaMemcpy(plans,input.data(),n*sizeof(Plan),cudaMemcpyHostToDevice)) &&
-        ok(cudaMemset(results,0,n*sizeof(Code)));
+        ok(cudaMemset(results,0,allocation));
     if (good && !words.empty()) {
         const size_t bytes=words.size()*sizeof(unsigned);
         good=ok(cudaMalloc(&stream,bytes)) && ok(cudaMemcpy(stream,words.data(),bytes,cudaMemcpyHostToDevice));
     }
     if (good) {
-        generate<<<(n+63)/64,64>>>(plans,results,n,stream);
-        good=ok(cudaGetLastError());
+        auto needed=reinterpret_cast<unsigned*>(results+n);
+        unsigned bytes=0;
+        generate<<<(n+63)/64,64>>>(plans,results,n,stream,needed,nullptr);
+        good=ok(cudaGetLastError()) && ok(cudaMemcpy(&bytes,needed,sizeof(bytes),cudaMemcpyDeviceToHost));
+        if (good && bytes) {
+            good=bytes<=code_limit*n && arena.alloc(bytes);
+            if (good) {
+                generate<<<(n+63)/64,64>>>(plans,results,n,stream,needed,arena.p);
+                good=ok(cudaGetLastError());
+                if (good && !packed) {
+                    extra.resize(bytes);
+                    good=ok(cudaMemcpy(extra.data(),arena.p,bytes,cudaMemcpyDeviceToHost));
+                }
+            }
+        }
         if (good && packed) {
             good=layout(results,offsets,names,image,total) &&
                 ok(cudaMemcpy2D(output.data(),sizeof(Code),results,sizeof(Code),4,n,cudaMemcpyDeviceToHost)) &&
@@ -317,7 +347,8 @@ int main() {
     if (!good) return 2;
     // Reject the entire batch before publishing a header or any earlier function.
     for (const auto& c:output) {
-        if (c.site_count>site_limit || !c.size || c.size>sizeof(c.data)) return 3;
+        if (c.site_count>site_limit || !c.size || c.size>code_limit) return 3;
+        if (!packed && c.size>sizeof(c.data) && size_t(c.start)+c.size>extra.size()) return 3;
     }
     if (object) {
         unsigned bytes=8+unsigned(image.size());
@@ -333,7 +364,7 @@ int main() {
     }
     for (const auto& c:output) {
         if (fwrite(&c.size,sizeof(c.size),1,stdout)!=1 ||
-            (!packed && fwrite(c.data,1,c.size,stdout)!=c.size)) return 4;
+            (!packed && fwrite(c.size>sizeof(c.data)?extra.data()+c.start:c.data,1,c.size,stdout)!=c.size)) return 4;
         if (extended && (fwrite(&c.site_count,sizeof(unsigned),1,stdout)!=1 ||
             fwrite(c.sites,sizeof(unsigned),c.site_count,stdout)!=c.site_count)) return 4;
     }

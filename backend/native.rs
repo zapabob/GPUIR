@@ -9,6 +9,8 @@ use std::process::{Command, Stdio};
 // SUB RSP,536 reserves 52 additional qwords above the fixed save area.
 pub(crate) const SPILL_PROLOGUE: [u8; 7] = [0x48, 0x81, 0xec, 0x18, 2, 0, 0];
 const WIDE_PROLOGUE: [u8; 7] = [0x48, 0x81, 0xec, 8, 4, 0, 0];
+// Mirrored by code_limit in native.cu. The first 4 KiB are inline.
+const CODE_LIMIT: usize = 32 * 1024;
 pub type Plan = [u32; 5];
 pub type Batch = Vec<(String, Vec<u32>)>;
 type Plans = BTreeMap<String, Plan>;
@@ -371,7 +373,7 @@ pub fn compile(
     let mut size = [0; 4];
     pipe.read_exact(&mut size)?;
     let bytes = u32::from_le_bytes(size) as usize;
-    if bytes > 12 + 0x400_0000 + batch.len() * (4096 + 18 + 200) {
+    if bytes > 12 + 0x400_0000 + batch.len() * (CODE_LIMIT + 18 + 200) {
         return Err(Error::other("excessive CUDA layout"));
     }
     let mut image = vec![0; bytes];
@@ -385,7 +387,7 @@ pub fn compile(
     let text_size = word(&mut data)?;
     let names = word(&mut data)?;
     let invalid = || Error::other("invalid CUDA object layout");
-    if text_size > 4096 * batch.len() || names > 0x400_0000 {
+    if text_size > CODE_LIMIT * batch.len() || names > 0x400_0000 {
         return Err(invalid());
     }
     let mut text = data.split_off(..text_size).ok_or_else(invalid)?.to_vec();
@@ -411,8 +413,11 @@ pub fn compile(
     let mut sites = crate::panic_sites::Sites::default();
     for (index, (name, program)) in batch.iter().enumerate() {
         let len = word(&mut data)?;
-        if !(1..=4096).contains(&len) {
+        if !(1..=CODE_LIMIT).contains(&len) {
             return Err(invalid());
+        }
+        if len > 4096 {
+            eprintln!("GPUIR CUDA extended_bytes={len}");
         }
         let base = cursor as u32;
         let code = text.get(cursor..cursor + len).ok_or_else(invalid)?;

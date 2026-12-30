@@ -146,7 +146,7 @@ __device__ void wide_return() {
 __device__ bool wide_sequence(Plan p,const unsigned* stream) {
     bool store[instruction_limit];
     unsigned slots[64];
-    // Only patch offsets after checking that all code fits in 4096 bytes.
+    // Patch offsets only when the entire function fits the current allocation.
     uint16_t offset[instruction_limit],fix[instruction_limit];
     if (!wide_slots(p,stream,slots,store)) return false;
     if (frame==120) emit(0x48,0x83,0xec,120);
@@ -221,13 +221,13 @@ __device__ bool wide_sequence(Plan p,const unsigned* stream) {
         wide_store(slots[dst]);
     }
     if (!p.c) wide_return();
-    if (size>sizeof(data)) return false;
+    if (size>capacity) return size<=code_limit;
     for (unsigned i=0;i<p.a;i++) {
         const unsigned* s=stream+12*i;
         if (s[0]!=26 && s[0]!=27) continue;
         for (unsigned j=0;j<(s[0]==27?2u:1u);j++) {
             unsigned at=fix[i]+5*j, delta=offset[s[4+j]]-at-4;
-            for (unsigned k=0;k<4;k++) data[at+k]=uint8_t(delta>>(8*k));
+            for (unsigned k=0;k<4;k++) this->dst[at+k]=uint8_t(delta>>(8*k));
         }
     }
     return true;

@@ -98,6 +98,19 @@ pub fn check(uuid: &str) {
                 .any(|b| b[..4] == prefix && b[4..] == offset.to_le_bytes()));
         }
     }
+    // A forward jump crosses the inline buffer. Regeneration must preserve
+    // the allocated slots and every byte of the original frame and body.
+    let mut extended = vec![op(0, 0), op(20, 1)];
+    extended.extend([op(257, 0); 250]);
+    extended.push(op(0, 1));
+    extended.extend_from_slice(&pressure[1..]);
+    let larger = run(uuid, 2, extended.len() as u32, &extended, 0);
+    let body = &larger[4..larger.len() - 4];
+    assert_eq!(&body[..7], &code[..7]);
+    assert_eq!(body[7], 0xe9);
+    let target = 12 + u32::from_le_bytes(body[8..12].try_into().unwrap()) as usize;
+    assert!(target > 4096);
+    assert_eq!(&body[target..], &code[7..]);
     run(uuid, 129, 129, &[], 1);
     run(uuid, 1, 513, &[], 1);
     let mut invalid: Vec<_> = (0..128).map(|i| op(0, i)).collect();
@@ -107,17 +120,53 @@ pub fn check(uuid: &str) {
     run(uuid, 128, 128, &invalid, 1);
     invalid[127] = op(20, 128);
     run(uuid, 128, 128, &invalid, 1);
-    // A valid instruction count can still exceed the machine code buffer.
+    // Cross the inline boundary twice with a small function in between.
+    // Raw and packed modes must agree even if GPU allocation order changes.
     let mut huge = vec![op(1, 0); 512];
     huge[0] = op(0, 0);
-    run(uuid, 1, 512, &huge, 3);
+    let mut raw = Vec::new();
+    let mut packed = Vec::new();
+    for (index, n) in [512, 2, 400].into_iter().enumerate() {
+        let mut ops = huge[..n].to_vec();
+        for (i, ins) in ops.iter_mut().enumerate().skip(1) {
+            ins[4] = (i + index * 1024) as u32;
+        }
+        let single = run(uuid, 1, n as u32, &ops, 0);
+        let len = u32::from_le_bytes(single[..4].try_into().unwrap()) as usize;
+        assert_eq!(len > 4096, n > 2);
+        assert_eq!(single.len(), len + 8);
+        assert_eq!(single[len + 3], 0xc3);
+        for ins in &ops[1..] {
+            assert!(single[4..4 + len]
+                .windows(10)
+                .any(|w| w[..2] == [0x48, 0xb8] && w[2..] == (ins[4] as u64).to_le_bytes()));
+        }
+        raw.extend([6, n as u32, 0, 1, 0]);
+        raw.extend(ops.iter().flatten().copied());
+        packed.extend_from_slice(&single[4..4 + len]);
+        packed.resize(packed.len().next_multiple_of(16), 0xcc);
+    }
+    let header = [0xe0000003];
+    let name_words = [
+        4,
+        u32::from_le_bytes(*b"big1"),
+        4,
+        u32::from_le_bytes(*b"tiny"),
+        4,
+        u32::from_le_bytes(*b"big2"),
+    ];
+    let image = send(uuid, header.into_iter().chain(raw).chain(name_words), 0);
+    assert_eq!(image[..4], (packed.len() as u32).to_le_bytes());
+    assert_eq!(image[8..8 + packed.len()], packed);
     // Reject the entire batch if a later function exceeds the byte budget.
     for header in [0xc000_0002, 0xe000_0002, 0xf000_0002] {
         let mut words = vec![header, 6, 2, 0, 1, 0];
         words.extend(op(0, 0));
         words.extend(op(22, 0));
-        words.extend([6, 512, 0, 1, 0]);
-        words.extend(huge.iter().flatten().copied());
+        words.extend([8, 512, 2, 0, 0]);
+        for _ in 0..512 {
+            words.extend([12, 0, 1, 2, 0, 0, 0, 0, 0, 0, 0, 0]);
+        }
         if header != 0xc000_0002 {
             words.extend([
                 4,
