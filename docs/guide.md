@@ -132,6 +132,18 @@ The runner sets `GPUIR_SPLIT=native` and `GPUIR_FUNCTIONS=scalar_bytes`. Supply 
 Look under the printed evidence directory for `sm_86\release\strata-gguf-preflight.exe` and `sm_120\release\strata-gguf-preflight.exe`. This test covers the helper only. The desktop application and inference engine have separate builds.
 
 
+### Export the tested helper for a Strata build
+
+To use the existing GPUIR compiler without rebuilding its DLL, run the following from the GPUIR directory with the two variables above set. Choose an existing absolute output directory which does not already contain `strata-gguf-preflight.exe`.
+
+```bat
+set "GPUIR_STRATA_OUT=D:\GPUIR-temp\staging"
+call strata-test.cmd
+if errorlevel 1 exit /b 1
+```
+
+The export checks the helper tree at Strata's committed HEAD against the pinned tree. Uncommitted edits are excluded. It builds the test runner in a private NVMe directory. After both cards pass and the probe responses match, it writes the x86-64 executable generated using the RTX 3080 to `%GPUIR_STRATA_OUT%\strata-gguf-preflight.exe`. The final `GPUIR_STRATA_EXE=` line gives its path. Wait for a successful exit before using the file. Clear `GPUIR_STRATA_OUT` to restore the normal test command.
+
 ## Explore the IR
 
 The standalone tool needs only Rust and Cargo. Run these examples in PowerShell to inspect an expression and emit a CUDA device function with overflow checks.

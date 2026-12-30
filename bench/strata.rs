@@ -62,6 +62,21 @@ fn gpuir_widths_match_original() {{
 }
 
 fn main() -> Result<()> {
+    let export = env::var_os("GPUIR_STRATA_OUT").map(std::path::PathBuf::from);
+    if let Some(dir) = &export {
+        if !dir.is_absolute() || !dir.is_dir() {
+            return Err("GPUIR_STRATA_OUT must be an existing absolute directory".into());
+        }
+        let tree = run(Command::new("git").args([
+            "-C",
+            &env::var("STRATA_REPO")?,
+            "rev-parse",
+            "HEAD:terminal/crates/strata-gguf-preflight",
+        ]))?;
+        if String::from_utf8(tree.stdout)?.trim() != TREE {
+            return Err("Strata HEAD differs from the tested GGUF helper tree".into());
+        }
+    }
     let root = fs::canonicalize(env::var("GPUIR_NVME_DIR")?)?;
     // Keep ordinary drive paths for Cargo flags and the Windows linker.
     let root = Path::new(
@@ -137,7 +152,15 @@ fn main() -> Result<()> {
             .args(["--crate-type=rlib", "src/lib.rs", "-o"])
             .arg(&lib))?;
         fs::write(dir.join("build.log"), &build.stderr)?;
-        if !String::from_utf8_lossy(&build.stderr).contains("selected functions by CUDA") {
+        let log = String::from_utf8_lossy(&build.stderr);
+        if !log.contains("selected functions by CUDA")
+            || !log
+                .lines()
+                .any(|line| line == format!("GPUIR CUDA device={name} {arch}"))
+            || !log
+                .lines()
+                .any(|line| line == "GPUIR CUDA selected=scalar_bytes")
+        {
             return Err("missing CUDA code generation".into());
         }
         let exe = release.join("strata-gguf-preflight.exe");
@@ -182,6 +205,21 @@ fn main() -> Result<()> {
     }
     if fs::read(root.join("sm_86/response.json"))? != fs::read(root.join("sm_120/response.json"))? {
         return Err("different JSON output".into());
+    }
+    if let Some(dir) = export {
+        use std::io::Write;
+        // Both executables target the same x86-64 host. Export the first
+        // tested variant only after both independent builds have passed.
+        let src = root.join("sm_86/release/strata-gguf-preflight.exe");
+        let dst = dir.join("strata-gguf-preflight.exe");
+        let bytes = fs::read(src)?;
+        let mut file = fs::File::create_new(&dst)?;
+        if let Err(e) = file.write_all(&bytes).and_then(|_| file.sync_all()) {
+            drop(file);
+            fs::remove_file(&dst)?;
+            return Err(e.into());
+        }
+        println!("GPUIR_STRATA_EXE={}", dst.display());
     }
     Ok(())
 }

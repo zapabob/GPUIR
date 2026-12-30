@@ -9,8 +9,24 @@ set "TMP=%TEMP%"
 set "RUSTUP_HOME=%~dp0target\rustup"
 set "RUSTUP_TOOLCHAIN=nightly-2026-12-30"
 set "GPUIR_NATIVE=%~dp0target\gpuir-native.exe"
+if defined GPUIR_STRATA_OUT goto export
 if not exist "%GPUIR_NATIVE%" call build-native.cmd || exit /b 1
 call build-backend.cmd || exit /b 1
 rustc --edition=2021 -Dwarnings bench\strata.rs -o target\strata-test.exe || exit /b 1
 target\strata-test.exe
+exit /b %ERRORLEVEL%
+
+:export
+rem A consumer build must not rewrite a DLL or runner in use by another job.
+if not exist "%GPUIR_NATIVE%" exit /b 1
+if not exist "target\rustc_codegen_gpuir.dll" exit /b 1
+if not exist "%GPUIR_STRATA_OUT%\." exit /b 1
+if exist "%GPUIR_STRATA_OUT%\strata-gguf-preflight.exe" (
+  echo Refusing to overwrite strata-gguf-preflight.exe 1>&2
+  exit /b 1
+)
+set "RUNNER=%TEMP%\strata-runner-%RANDOM%-%RANDOM%"
+mkdir "%RUNNER%" || exit /b 1
+rustc --edition=2021 -Dwarnings bench\strata.rs -o "%RUNNER%\strata-test.exe" || exit /b 1
+"%RUNNER%\strata-test.exe"
 exit /b %ERRORLEVEL%
