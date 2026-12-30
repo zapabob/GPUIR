@@ -175,13 +175,35 @@ pub fn wide_integer(body: &Body<'_>) -> Option<Vec<u32>> {
 }
 
 pub fn lower<'tcx>(tcx: TyCtxt<'tcx>, body: &Body<'tcx>, targets: &[String]) -> Option<Vec<u32>> {
-    translate(tcx, body, 0, targets)
+    translate(tcx, body, 0, targets, false)
+}
+pub fn destructor<'tcx>(
+    tcx: TyCtxt<'tcx>,
+    body: &Body<'tcx>,
+    targets: &[String],
+) -> Option<Vec<u32>> {
+    if body.arg_count != 1
+        || body.basic_blocks.len() != 1
+        || !body.return_ty().is_unit()
+        || !matches!(
+            body.basic_blocks[START_BLOCK].terminator.kind,
+            TerminatorKind::Return
+        )
+    {
+        return None;
+    }
+    let ty::Ref(_, record, _) = body.local_decls[Local::from_usize(1)].ty.kind() else {
+        return None;
+    };
+    crate::cleanup::method(tcx, record)?;
+    translate(tcx, body, 0, targets, true)
 }
 fn translate<'tcx>(
     tcx: TyCtxt<'tcx>,
     body: &Body<'tcx>,
     depth: u8,
     targets: &[String],
+    dropping: bool,
 ) -> Option<Vec<u32>> {
     if depth > 3 {
         return None;
@@ -194,7 +216,31 @@ fn translate<'tcx>(
     let paired = (1..=body.arg_count).any(|i| pair(body, i));
     let mut locals = body.local_decls.len() as u32;
     let mut overflow = [None; 63];
+    let mut guards = Vec::new();
+    let mut aliases = [false; 64];
     for (i, decl) in body.local_decls.iter().enumerate() {
+        if dropping && i == 0 {
+            continue;
+        }
+        if dropping && i > 1 && decl.ty.is_ref() {
+            aliases[i] = true;
+            continue;
+        }
+        if i > body.arg_count
+            && matches!(decl.ty.kind(),ty::Adt(def,_) if def.is_struct() && def.destructor(tcx).is_some())
+        {
+            if guards.len() == 3 || depth != 0 || dropping {
+                return None;
+            }
+            let method = crate::cleanup::method(tcx, decl.ty)?;
+            guards.push((
+                Local::from_usize(i),
+                targets
+                    .binary_search(&tcx.symbol_name(method).name.to_string())
+                    .ok()? as u64,
+            ));
+            continue;
+        }
         if i > body.arg_count
             && matches!(decl.ty.kind(),ty::Tuple(f) if f.len()==2 && f[0].is_integral() && flags(f[0]).is_some() && f[1].is_bool())
         {
@@ -274,6 +320,9 @@ fn translate<'tcx>(
                 let width = memory_width(t)?;
                 Some(0x80000000 | (offset as u32) << 8 | width | i as u32)
             }
+            [ProjectionElem::Deref] if aliases[i] => {
+                Some(0x80000001 | memory_width(p.ty(&body.local_decls, tcx).ty)?)
+            }
             [ProjectionElem::Deref]
                 if i > 0 && i <= body.arg_count && body.local_decls[p.local].ty.is_ref() =>
             {
@@ -336,8 +385,23 @@ fn translate<'tcx>(
             emit(5, a.index() as u32, (a.index() as u32, 0), (255, 1));
         }
     }
+    if dropping {
+        emit(257, 1, (0x80000021, 0), zero);
+    }
+    let mut protected = false;
+    let mut needs_handler = false;
     for (id, bb) in body.basic_blocks.iter().enumerate() {
+        if protected {
+            emit(45, 0, zero, zero);
+            protected = false;
+        }
         emit(0, id as u32, zero, zero);
+        if bb.is_cleanup {
+            if guards.is_empty() {
+                return None;
+            }
+            continue;
+        }
         let mut refs = [None; 63];
         for stmt in &bb.statements {
             let pair = match &stmt.kind {
@@ -347,6 +411,33 @@ fn translate<'tcx>(
                 | StatementKind::Nop => continue,
                 _ => return None,
             };
+            if dropping
+                && pair.0.as_local() == Some(RETURN_PLACE)
+                && matches!(pair.1, Rvalue::Use(Operand::Constant(_), _))
+            {
+                continue;
+            }
+            if dropping && pair.0.as_local().is_some_and(|l| aliases[l.index()]) {
+                let Rvalue::Use(Operand::Copy(src) | Operand::Move(src), _) = &pair.1 else {
+                    return None;
+                };
+                if src.local.index() != 1
+                    || !matches!(src.projection[..],[ProjectionElem::Deref,ProjectionElem::Field(f,_)] if f.index()==0)
+                {
+                    return None;
+                }
+                continue;
+            }
+            if let Some(index) = guards.iter().position(|g| pair.0.as_local() == Some(g.0)) {
+                let Rvalue::Aggregate(_, fields) = &pair.1 else {
+                    return None;
+                };
+                if fields.len() != 1 {
+                    return None;
+                }
+                emit(41, 0, operand(&fields.raw[0])?, (255, index as u64));
+                continue;
+            }
             if paired {
                 if let Some(idx) = index(pair.0, body) {
                     let Rvalue::Use(x, _) = &pair.1 else {
@@ -471,7 +562,34 @@ fn translate<'tcx>(
                 _ => return None,
             }
         }
+        if let TerminatorKind::Call {
+            unwind: UnwindAction::Cleanup(edge),
+            ..
+        }
+        | TerminatorKind::Assert {
+            unwind: UnwindAction::Cleanup(edge),
+            ..
+        } = bb.terminator.kind
+        {
+            for index in crate::cleanup::edge(body, edge, &guards)? {
+                emit(44, 0, zero, (255, index as u64));
+            }
+            protected = true;
+            needs_handler = true;
+        }
         match &bb.terminator.kind {
+            TerminatorKind::Drop {
+                place,
+                target,
+                unwind:
+                    UnwindAction::Continue | UnwindAction::Unreachable | UnwindAction::Cleanup(_),
+                ..
+            } => {
+                let index = guards.iter().position(|g| Some(g.0) == place.as_local())?;
+                emit(42, 0, zero, (255, (guards[index].1 << 32) | index as u64));
+                emit(20, target.index() as u32, zero, zero);
+            }
+            TerminatorKind::Return if dropping => emit(22, 0, zero, zero),
             TerminatorKind::Call {
                 func: Operand::Constant(f),
                 args,
@@ -482,10 +600,7 @@ fn translate<'tcx>(
             } if args.first().is_some_and(|a| {
                 matches!(a.node.ty(&body.local_decls,tcx).kind(),
                     ty::Ref(_,t,_) if matches!(t.kind(),ty::Dynamic(..)))
-            }) && !matches!(
-                unwind,
-                UnwindAction::Cleanup(_) | UnwindAction::Terminate(_)
-            ) =>
+            }) && !matches!(unwind, UnwindAction::Terminate(_)) =>
             {
                 let ty::FnDef(did, types) = f.const_.ty().kind() else {
                     return None;
@@ -541,10 +656,7 @@ fn translate<'tcx>(
                 unwind,
                 ..
             } if matches!(func.ty(&body.local_decls, tcx).kind(), ty::FnPtr(..))
-                && !matches!(
-                    unwind,
-                    UnwindAction::Cleanup(_) | UnwindAction::Terminate(_)
-                ) =>
+                && !matches!(unwind, UnwindAction::Terminate(_)) =>
             {
                 let sig = func.ty(&body.local_decls, tcx).fn_sig(tcx).skip_binder();
                 if sig.abi() != rustc_abi::ExternAbi::Rust
@@ -575,12 +687,7 @@ fn translate<'tcx>(
                 target: None,
                 unwind,
                 ..
-            } if args.len() == 1
-                && !matches!(
-                    unwind,
-                    UnwindAction::Cleanup(_) | UnwindAction::Terminate(_)
-                ) =>
-            {
+            } if args.len() == 1 && !matches!(unwind, UnwindAction::Terminate(_)) => {
                 let ty::FnDef(did, _) = f.const_.ty().kind() else {
                     return None;
                 };
@@ -618,10 +725,8 @@ fn translate<'tcx>(
                 target: Some(to),
                 unwind,
                 ..
-            } if !matches!(
-                unwind,
-                UnwindAction::Cleanup(_) | UnwindAction::Terminate(_)
-            ) && matches!(f.const_.ty().kind(),ty::FnDef(id,_) if id.is_local() && matches!(tcx.def_kind(id),rustc_hir::def::DefKind::Fn)) =>
+            } if !matches!(unwind, UnwindAction::Terminate(_))
+                && matches!(f.const_.ty().kind(),ty::FnDef(id,_) if id.is_local() && matches!(tcx.def_kind(id),rustc_hir::def::DefKind::Fn)) =>
             {
                 let ty::FnDef(did, types) = f.const_.ty().kind() else {
                     return None;
@@ -672,7 +777,7 @@ fn translate<'tcx>(
                         continue;
                     }
                 }
-                let sub = translate(tcx, &callee, depth + 1, targets)?;
+                let sub = translate(tcx, &callee, depth + 1, targets, false)?;
                 let base = locals;
                 let remap = |id: u32| {
                     if id == 255 {
@@ -728,11 +833,7 @@ fn translate<'tcx>(
                 target,
                 unwind,
                 ..
-            } if !matches!(
-                unwind,
-                UnwindAction::Cleanup(_) | UnwindAction::Terminate(_)
-            ) =>
-            {
+            } if !matches!(unwind, UnwindAction::Terminate(_)) => {
                 let pos = bb.terminator.source_info.span.source_callsite().lo().0;
                 let kind = match &**msg {
                     AssertKind::Overflow(BinOp::Add, ..) => 40,
@@ -809,6 +910,14 @@ fn translate<'tcx>(
                 emit(20, targets.otherwise().index() as u32, zero, zero);
             }
             _ => return None,
+        }
+    }
+    if protected {
+        emit(45, 0, zero, zero);
+    }
+    if needs_handler {
+        for (index, (_, idx)) in guards.iter().enumerate() {
+            emit(43, 0, zero, (255, (idx << 32) | index as u64));
         }
     }
     words[3] = next_label;

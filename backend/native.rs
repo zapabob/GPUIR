@@ -391,23 +391,23 @@ pub fn compile(
                 .as_chunks::<8>()
                 .0
                 .iter()
-                .any(|op| matches!(op[0], 38 | 40));
-        if calls {
-            if !data[..len].starts_with(&[0x48, 0x83, 0xec, 104]) {
-                return Err(Error::other("missing Win64 prologue"));
-            }
-            frames.push(((symbols.len() / 18 - 1) as u32, len as u32));
+                .any(|op| matches!(op[0], 38 | 40..=45));
+        if calls && !data[..len].starts_with(&[0x48, 0x83, 0xec, 120]) {
+            return Err(Error::other("missing Win64 prologue"));
         }
         text.extend_from_slice(&data[..len]);
         text.resize(text.len().next_multiple_of(16), 0xcc);
         data = &data[len..];
         if extended {
-            sites.read(
+            let scope = sites.read(
                 &mut data,
                 program,
                 base,
                 &text[base as usize..base as usize + len],
             )?;
+            if calls {
+                frames.push(((symbols.len() / 18 - 1) as u32, len as u32, scope));
+            }
         }
     }
     if !data.is_empty() {
@@ -418,9 +418,10 @@ pub fn compile(
     let reloc = sites.relocations;
     let mut pdata = Vec::new();
     let mut fixups = Vec::new();
-    // One UNWIND_INFO covers the common four-byte SUB RSP,104 prologue.
-    // UWOP_ALLOC_SMALL stores (104-8)/8 in the upper nibble.
-    let xdata = [1, 4, 1, 0, 4, 0xc2, 0, 0];
+    // One UNWIND_INFO covers the common four-byte SUB RSP,120 prologue.
+    // UWOP_ALLOC_SMALL stores (120-8)/8 in the upper nibble.
+    let mut xdata = vec![1, 4, 1, 0, 4, 0xe2, 0, 0];
+    let mut xrel = Vec::new();
     let mut sections = vec![(
         b".text".as_slice(),
         text.as_slice(),
@@ -431,8 +432,37 @@ pub fn compile(
         let info = (symbols.len() / 18) as u32;
         symbols.extend(b"$unwind\0");
         symbols.extend([0, 0, 0, 0, 3, 0, 0, 0, 3, 0]);
-        for &(symbol, len) in &frames {
-            for (target, addend) in [(symbol, 0), (symbol, len), (info, 0)] {
+        let handler = info + 1;
+        if frames.iter().any(|(_, _, s)| s.thunk != 0) {
+            symbols.extend([0; 4]);
+            symbols.extend((strings.len() as u32).to_le_bytes());
+            strings.extend(b"__C_specific_handler\0");
+            symbols.extend([0, 0, 0, 0, 0, 0, 0x20, 0, 2, 0]);
+        }
+        for &(symbol, mut len, ref scope) in &frames {
+            let mut unwind = 0;
+            if scope.thunk != 0 {
+                len = scope.thunk;
+                unwind = xdata.len() as u32;
+                // UNW_FLAG_UHANDLER followed by the Windows termination scope table.
+                xdata.extend([0x11, 4, 1, 0, 4, 0xe2, 0, 0]);
+                let mut entry = |target: u32, addend: u32, next: u32| {
+                    xrel.extend((xdata.len() as u32).to_le_bytes());
+                    xrel.extend(target.to_le_bytes());
+                    xrel.extend(3u16.to_le_bytes());
+                    xdata.extend(addend.to_le_bytes());
+                    if next != u32::MAX {
+                        xdata.extend(next.to_le_bytes());
+                    }
+                };
+                entry(handler, 0, scope.ranges.len() as u32);
+                for &(begin, end, index) in &scope.ranges {
+                    entry(symbol, begin, u32::MAX);
+                    entry(symbol, end, u32::MAX);
+                    entry(symbol, scope.thunks[index], 0);
+                }
+            }
+            for (target, addend) in [(symbol, 0), (symbol, len), (info, unwind)] {
                 fixups.extend((pdata.len() as u32).to_le_bytes());
                 fixups.extend(target.to_le_bytes());
                 fixups.extend(3u16.to_le_bytes()); // IMAGE_REL_AMD64_ADDR32NB
@@ -440,7 +470,7 @@ pub fn compile(
             }
         }
         sections.push((b".pdata", &pdata, &fixups, 0x40300040));
-        sections.push((b".xdata", &xdata, &[], 0x40300040));
+        sections.push((b".xdata", &xdata, &xrel, 0x40300040));
     }
     let mut header = vec![0u8; (20 + 40 * sections.len()).next_multiple_of(16)];
     header[..4].copy_from_slice(&[0x64, 0x86, sections.len() as u8, 0]);

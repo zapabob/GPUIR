@@ -7,6 +7,12 @@ use std::{
 };
 
 #[derive(Default)]
+pub struct Cleanup {
+    pub ranges: Vec<(u32, u32, usize)>,
+    pub thunks: [u32; 3],
+    pub thunk: u32,
+}
+#[derive(Default)]
 pub struct Sites {
     pub relocations: Vec<u8>,
     pub symbols: Vec<u8>,
@@ -27,16 +33,56 @@ impl Sites {
         program: &[u32],
         base: u32,
         code: &[u8],
-    ) -> io::Result<()> {
+    ) -> io::Result<Cleanup> {
+        let mut scope = Cleanup::default();
+        let mut begin = Vec::new();
         let mut count = read_word(data)?;
         if count > 48 {
             return Err(Error::other("too many CUDA panic sites"));
         }
         for pair in program[5..].as_chunks::<8>().0.windows(2) {
             let op = pair[1][0];
-            if op == 40 {
+            if matches!(op, 44 | 45) {
+                let pos = read_word(data)?;
+                if count == 0 || pos as usize >= code.len() {
+                    return Err(Error::other("invalid cleanup boundary"));
+                }
+                count -= 1;
+                if op == 44 {
+                    begin.push((pos, pair[1][6] as usize));
+                } else {
+                    if begin.is_empty() {
+                        return Err(Error::other("missing cleanup start"));
+                    }
+                    for (start, index) in begin.drain(..) {
+                        if start >= pos {
+                            return Err(Error::other("bad cleanup range"));
+                        }
+                        scope.ranges.push((start, pos, index));
+                    }
+                }
+                continue;
+            }
+            if matches!(op, 40 | 42 | 43) {
                 let off = read_word(data)? as usize;
-                if count == 0 || off < 1 || code.get(off - 1..off + 4) != Some(&[0xe8, 0, 0, 0, 0])
+                let opcode = if op == 43 { 0xe9 } else { 0xe8 };
+                if op == 43 {
+                    let index = pair[1][6] as usize;
+                    if index >= 3
+                        || off < 5
+                        || code.get(off - 5..off - 1)
+                            != Some(&[0x48, 0x8d, 0x4a, 96 + 8 * index as u8])
+                    {
+                        return Err(Error::other("missing cleanup thunk"));
+                    }
+                    scope.thunks[index] = off as u32 - 5;
+                    if index == 0 {
+                        scope.thunk = off as u32 - 5;
+                    }
+                }
+                if count == 0
+                    || off < 1
+                    || code.get(off - 1..off + 4) != Some(&[opcode, 0, 0, 0, 0])
                 {
                     return Err(Error::other("invalid direct call"));
                 }
@@ -51,7 +97,7 @@ impl Sites {
                 return Err(Error::other("missing CUDA panic site"));
             }
             let off = read_word(data)? as usize;
-            let branch = if code.starts_with(&[0x48, 0x83, 0xec, 104]) {
+            let branch = if code.starts_with(&[0x48, 0x83, 0xec, 120]) {
                 0xe8
             } else {
                 0xe9
@@ -66,7 +112,16 @@ impl Sites {
         if count != 0 {
             return Err(Error::other("extra CUDA panic site"));
         }
-        Ok(())
+        if !begin.is_empty()
+            || scope.ranges.is_empty() != (scope.thunk == 0)
+            || scope
+                .ranges
+                .iter()
+                .any(|r| r.1 > scope.thunk || r.2 >= 3 || scope.thunks[r.2] == 0)
+        {
+            return Err(Error::other("incomplete cleanup metadata"));
+        }
+        Ok(scope)
     }
     fn reloc(&mut self, offset: u32, index: u32, kind: u16) {
         self.relocations.extend(offset.to_le_bytes());

@@ -27,10 +27,13 @@ fn check(dir: &Path, uuid: &str, name: &str, arch: &str) -> Result<()> {
         ("integer_checks", "integer_checks", 8),
         ("wide", "wide", 7),
         ("callbacks", "callbacks", 7),
+        ("guards", "guards", 6),
+        ("guards_abort", "guards", 6),
+        ("unsupported_drop", "", 0),
         ("unsupported", "", 0),
     ] {
-        let (source, panic) = if case == "features_abort" {
-            ("features", "-Cpanic=abort")
+        let (source, panic) = if let Some(base) = case.strip_suffix("_abort") {
+            (base, "-Cpanic=abort")
         } else {
             (case, "-Cpanic=unwind")
         };
@@ -51,7 +54,7 @@ fn check(dir: &Path, uuid: &str, name: &str, arch: &str) -> Result<()> {
                 "-Coverflow-checks=no"
             })
             .arg(if count == 0 {
-                "tests/native/unsupported.rs".to_owned()
+                format!("tests/native/{case}.rs")
             } else {
                 format!("examples/{source}.rs")
             })
@@ -66,16 +69,21 @@ fn check(dir: &Path, uuid: &str, name: &str, arch: &str) -> Result<()> {
         fs::write(dir.join(format!("{case}.log")), &log)?;
         if count == 0 {
             if result.status.success()
-                || !log.contains("unsupported type u128")
+                || !log.contains(if case == "unsupported_drop" {
+                    "unsupported destructor body"
+                } else {
+                    "unsupported type u128"
+                })
                 || log.contains("LLVM fallback")
                 || lib.exists()
             {
                 return Err(format!("expected rejection: {log}").into());
             }
-            println!("{arch} rejected unsupported crate with LLVM fallback requested");
+            println!("{arch} rejected {case} crate with LLVM fallback requested");
             continue;
         }
         let frames = match case {
+            "guards" | "guards_abort" => 4,
             "callbacks" => count,
             "features" | "features_abort" => 3,
             "scalars" => 1,
@@ -133,6 +141,8 @@ fn check(dir: &Path, uuid: &str, name: &str, arch: &str) -> Result<()> {
         let verdict = String::from_utf8(run.stdout)?;
         let expected = match case {
             "callbacks" => "65536 callback, virtual and recursive cases, four caught panics and four guard drops passed",
+            "guards"=>"65536 guard cases and six unwind paths passed",
+            "guards_abort"=>"65536 guard cases under abort passed",
             "checked" => "147 arithmetic",
             "integer_checks" => "558 signed",
             _ => "65536",

@@ -1,4 +1,4 @@
-// A non-leaf reserves 32 bytes of shadow space, eight spill slots and alignment.
+// A non-leaf reserves 32 bytes of shadow space, eight spill slots and three guard slots.
 unsigned frame;
 __device__ void stack(unsigned prefix,unsigned op,unsigned modrm,unsigned offset) {
     if (frame) { emit(prefix,op,modrm+0x40,0x24);imm(frame+offset); }
@@ -68,7 +68,7 @@ __device__ void floating(unsigned op,bool wide) {
 __device__ void scalar(Plan p,const unsigned* stream) {
     unsigned offsets[32]={};
     frame=0;
-    for(unsigned i=0;i<p.a;i++) if (stream[i*8]==38 || stream[i*8]==40) frame=104;
+    for(unsigned i=0;i<p.a;i++) if (stream[i*8]==38 || (stream[i*8]>=40 && stream[i*8]<=45)) frame=120;
     // Near branches have a fixed width. The first pass determines every target.
     for (unsigned pass=0;pass<2;pass++) {
         size=0;
@@ -87,6 +87,23 @@ __device__ void scalar(Plan p,const unsigned* stream) {
             if (op==0) {offsets[d]=size;continue;}
             if (op==20) {byte(0xe9);imm(offsets[d]-size-4);continue;}
             if (op==31) continue;
+            if (op==44 || op==45) {
+                // Windows tests the return PC against a half-open scope. Keep
+                // even a diverging CALL's return address inside that scope.
+                if (op==45) byte(0x90);
+                sites[site_count++]=size;continue;
+            }
+            if (op==43) {
+                // The termination handler receives the establisher frame in RDX.
+                emit(0x48,0x8d,0x4a,96+8*s[6],0xe9);
+                sites[site_count++]=size;imm(0);continue;
+            }
+            if (op==42) {
+                preserve(false);
+                emit(0x48,0x8d,0x4c,0x24,96+8*s[6],0xe8);
+                sites[site_count++]=size;imm(0);
+                preserve(true);continue;
+            }
             if (op==37) {
                 stack(0x48,0x8b,0x44,8*s[4]);
                 store_slot(d,0);continue;
@@ -103,6 +120,7 @@ __device__ void scalar(Plan p,const unsigned* stream) {
                 continue;
             }
             load_slot(s[2],0,s+4);
+            if (op==41) {emit(0x48,0x89,0x44,0x24,96+8*s[6]);continue;}
             if (op==39) {
                 emit(0x48,0x89,0x44,0x24,8*s[6]);continue;
             }

@@ -77,6 +77,22 @@ pub fn unit(tcx: TyCtxt<'_>) -> Result<crate::bridge::Unit, String> {
                 return Err("static or global assembly".into());
             };
             let did = instance.def_id();
+            if strict
+                && matches!(data.linkage, rustc_attr_ir::Linkage::Internal)
+                && matches!(instance.def,ty::InstanceKind::Shim(ty::ShimKind::DropGlue(_,Some(t))) if crate::cleanup::method(tcx,t).is_some())
+            {
+                // The only field is a reference. The direct method call exhausts the glue.
+                continue;
+            }
+            let destructor = strict
+                && did.is_local()
+                && matches!(tcx.def_kind(did), rustc_hir::def::DefKind::AssocFn)
+                && tcx
+                    .impl_of_assoc(did)
+                    .and_then(|id| tcx.impl_opt_trait_ref(id))
+                    .is_some_and(|tr| {
+                        Some(tr.skip_binder().def_id) == tcx.lang_items().drop_trait()
+                    });
             // Primitive comparison calls are now instructions. Only discard internal
             // copies of those methods, never a public symbol or a user implementation.
             if strict
@@ -96,9 +112,9 @@ pub fn unit(tcx: TyCtxt<'_>) -> Result<crate::bridge::Unit, String> {
             }
             if !did.is_local()
                 || !matches!(instance.def, ty::InstanceKind::Item(_))
-                || !matches!(tcx.def_kind(did), rustc_hir::def::DefKind::Fn)
+                || (!destructor && !matches!(tcx.def_kind(did), rustc_hir::def::DefKind::Fn))
             {
-                return Err("requires a local free function".into());
+                return Err(format!("unsupported mono item {instance:?}"));
             }
             let sig = tcx.fn_sig(did).skip_binder().skip_binder();
             let name = tcx.symbol_name(*instance).name.to_string();
@@ -108,7 +124,8 @@ pub fn unit(tcx: TyCtxt<'_>) -> Result<crate::bridge::Unit, String> {
                 .map_err(|_| "ABI lookup failed")?;
             if !matches!(sig.abi(), ExternAbi::C { unwind: false } | ExternAbi::Rust)
                 || sig.c_variadic()
-                || !matches!(abi.ret.mode, PassMode::Direct(_) | PassMode::Pair(..))
+                || !(matches!(abi.ret.mode, PassMode::Direct(_) | PassMode::Pair(..))
+                    || destructor && matches!(abi.ret.mode, PassMode::Ignore))
                 || abi
                     .args
                     .iter()
@@ -134,6 +151,12 @@ pub fn unit(tcx: TyCtxt<'_>) -> Result<crate::bridge::Unit, String> {
             };
             if !names.insert(name.clone()) {
                 return Err("repeated codegen symbol".into());
+            }
+            if destructor {
+                let plan = crate::scalar::destructor(tcx, body, &targets)
+                    .ok_or("unsupported destructor body")?;
+                programs.push((name, plan));
+                continue;
             }
             if strict
                 && sig.abi() == ExternAbi::Rust
@@ -228,7 +251,7 @@ pub fn unit(tcx: TyCtxt<'_>) -> Result<crate::bridge::Unit, String> {
             continue;
         }
         for op in program[5..].as_chunks_mut::<8>().0 {
-            if op[0] == 40 {
+            if matches!(op[0], 40 | 42 | 43) {
                 let name = targets.get(op[7] as usize).ok_or("bad call index")?;
                 op[7] = *indices.get(name).ok_or("missing direct call target")?;
             }

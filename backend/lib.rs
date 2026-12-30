@@ -21,6 +21,7 @@ use rustc_session::output::OutputType;
 use rustc_session::{CodegenBackendInit, EarlySession, Session};
 use std::{any::Any, fs, path::PathBuf, process::Command, sync::Arc};
 mod bridge;
+mod cleanup;
 mod graph;
 mod lower;
 mod native;

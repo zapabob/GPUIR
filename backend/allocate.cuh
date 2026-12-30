@@ -8,7 +8,7 @@ __device__ bool branch(unsigned op) {
     return op==20 || op==21 || (op>=25 && op<=27);
 }
 __device__ bool assigns(unsigned op) {
-    return op!=0 && !branch(op) && op!=22 && op!=24 && op!=28 && op!=29 && op!=31 && op!=39;
+    return op!=0 && !branch(op) && op!=22 && op!=24 && op!=28 && op!=29 && op!=31 && op!=39 && op<41;
 }
 __device__ bool allocate_slots(Plan plan,unsigned* stream) {
     unsigned labels[32]={};
