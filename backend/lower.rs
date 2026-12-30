@@ -270,6 +270,23 @@ pub fn unit(tcx: TyCtxt<'_>) -> Result<crate::bridge::Unit, String> {
                     continue;
                 }
             }
+            // Fat references may be passed and returned entirely in registers,
+            // even when the MIR constructs a niche-encoded enum around them.
+            if strict
+                && sig.abi() == ExternAbi::Rust
+                && std::iter::once(&abi.ret).chain(abi.args.iter()).any(|arg| {
+                    matches!(arg.mode, PassMode::Pair(..))
+                        && crate::aggregate::slice_abi(arg.layout.ty)
+                })
+            {
+                let modes = std::iter::once(&abi.ret.mode)
+                    .chain(abi.args.iter().map(|a| &a.mode))
+                    .collect::<Vec<_>>();
+                if let Some(plan) = crate::aggregate::lower(tcx, body, &modes) {
+                    programs.push((name, plan));
+                    continue;
+                }
+            }
             let graph =
                 lower(tcx, body, name.clone(), &mut called).map_err(|e| format!("{name}: {e}"))?;
             if abi.args.len() != graph.params

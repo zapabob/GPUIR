@@ -32,7 +32,7 @@ fn check(dir: &Path, uuid: &str, name: &str, arch: &str) -> Result<()> {
         ("integer_checks", "integer_checks", 8),
         ("wide", "wide", 48),
         ("wide_flow", "wide_flow", 2),
-        ("literals", "literals", 2),
+        ("literals", "literals", 15),
         ("callbacks", "callbacks", 7),
         ("guards", "guards", 6),
         ("futures", "futures", 8),

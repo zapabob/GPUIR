@@ -13,26 +13,39 @@ use rustc_target::callconv::PassMode;
 
 type Value = (u32, u64);
 const ZERO: Value = (255, 0);
+fn byte_slice(t: ty::Ty<'_>) -> bool {
+    matches!(t.kind(),ty::Ref(_,inner,_) if matches!(inner.kind(),ty::Slice(elem) if matches!(elem.kind(),ty::Uint(ty::UintTy::U8))))
+}
+fn slice_ty(t: ty::Ty<'_>) -> bool {
+    matches!(t.kind(),ty::Ref(_,inner,_) if matches!(inner.kind(),ty::Str|ty::Slice(_)))
+}
+pub(crate) fn slice_abi(t: ty::Ty<'_>) -> bool {
+    slice_ty(t) || matches!(t.kind(),ty::Adt(_,args) if args.types().any(slice_ty))
+}
 #[derive(Clone)]
 enum Literal {
     Bits(u64),
     Text(Vec<u8>),
 }
 impl Literal {
+    fn text(tcx: TyCtxt<'_>, val: ConstValue) -> Option<Self> {
+        let bytes = val.try_get_slice_bytes_for_diagnostics(tcx)?;
+        if bytes.len() > 512 {
+            return None;
+        }
+        std::str::from_utf8(bytes).ok()?;
+        Some(Self::Text(bytes.to_vec()))
+    }
     fn read<'t>(tcx: TyCtxt<'t>, op: &Operand<'t>) -> Option<Self> {
         let Operand::Constant(c) = op else {
             return None;
         };
         if matches!(c.const_.ty().kind(),ty::Ref(_,t,_) if t.is_str()) {
-            let Const::Val(val, _) = c.const_ else {
-                return None;
-            };
-            let bytes = val.try_get_slice_bytes_for_diagnostics(tcx)?;
-            if bytes.len() > 512 {
-                return None;
-            }
-            std::str::from_utf8(bytes).ok()?;
-            return Some(Self::Text(bytes.to_vec()));
+            let val = c
+                .const_
+                .eval(tcx, ty::TypingEnv::fully_monomorphized(), c.span)
+                .ok()?;
+            return Self::text(tcx, val);
         }
         Some(Self::Bits(value(&[], op)?.1))
     }
@@ -99,6 +112,7 @@ fn constant_tuples<'t>(tcx: TyCtxt<'t>, body: &Body<'t>) -> Vec<Option<Vec<Liter
 }
 #[derive(Clone, Default)]
 struct Node {
+    slice: bool,
     text: bool,
     constants: Option<Vec<Literal>>,
     tag: Option<Box<Node>>,
@@ -141,9 +155,10 @@ impl Node {
             return Some(n);
         }
         match l.ty.kind() {
-            ty::Ref(_, t, _) if t.is_str() && l.size.bytes() == 16 && l.fields.count() == 2 => {
+            ty::Ref(_, t, _) if slice_ty(l.ty) && l.size.bytes() == 16 && l.fields.count() == 2 => {
                 *budget = budget.checked_sub(2)?;
-                n.text = true;
+                n.text = t.is_str();
+                n.slice = true;
                 for i in 0..2 {
                     let pos = offset + l.fields.offset(i).bytes();
                     if pos > 0x7fffff {
@@ -301,6 +316,13 @@ impl Node {
             if index != empty {
                 return Some(());
             }
+            // A returned None has no length. Do not expose an uninitialised
+            // register in the second half of the outgoing pair.
+            if tag.slot == 0 {
+                if let Some((_, len)) = self.niche_pair() {
+                    out.mov(len, ZERO);
+                }
+            }
             value
         } else {
             self.fields.get(index)?.discriminant
@@ -341,7 +363,31 @@ impl Node {
         }
         Some(())
     }
+    fn niche_pair(&self) -> Option<(&Node, &Node)> {
+        let (empty, 0) = self.niche? else { return None };
+        let [payload] = self
+            .fields
+            .get(1usize.checked_sub(empty)?)?
+            .fields
+            .as_slice()
+        else {
+            return None;
+        };
+        let [ptr, len] = payload.fields.as_slice() else {
+            return None;
+        };
+        (payload.slice
+            && self.fields.get(empty)?.fields.is_empty()
+            && ptr.offset == self.tag.as_ref()?.offset
+            && ptr.width == 32
+            && len.width == 32
+            && ptr.offset + 8 == len.offset)
+            .then_some((ptr, len))
+    }
     fn pair(&self) -> Option<(&Node, &Node)> {
+        if self.niche.is_some() {
+            return self.niche_pair();
+        }
         let [a, b] = self.fields.as_slice() else {
             return None;
         };
@@ -425,6 +471,31 @@ impl Node {
     ) -> Option<()> {
         match op {
             Operand::Copy(p) | Operand::Move(p) => self.transfer(place(vars, *p)?, out),
+            Operand::Constant(c) if self.niche_pair().is_some() => {
+                let t = c.const_.ty();
+                let val = c
+                    .const_
+                    .eval(tcx, ty::TypingEnv::fully_monomorphized(), c.span)
+                    .ok()?;
+                let parts = tcx.try_destructure_mir_constant_for_user_output(val, t)?;
+                let arm = parts.variant?.index();
+                if self.niche?.0 == arm {
+                    if !parts.fields.is_empty() {
+                        return None;
+                    }
+                    return self.write_tag(arm, out);
+                }
+                let [(field, _)] = parts.fields[..] else {
+                    return None;
+                };
+                let [payload] = self.fields.get(arm)?.fields.as_slice() else {
+                    return None;
+                };
+                if !payload.text {
+                    return None;
+                }
+                Literal::text(tcx, field)?.write(payload, out)
+            }
             Operand::Constant(_) => Literal::read(tcx, op)?.write(self, out),
             _ => None,
         }
@@ -669,6 +740,18 @@ pub fn lower<'t>(tcx: TyCtxt<'t>, b: &Body<'t>, modes: &[&PassMode]) -> Option<V
                     }
                 }
                 Rvalue::Use(op, _) => dst.assign(tcx, op, &vars, &mut out)?,
+                Rvalue::UnaryOp(UnOp::PtrMetadata, Operand::Copy(p) | Operand::Move(p))
+                    if slice_ty(p.ty(&b.local_decls, tcx).ty) =>
+                {
+                    let len = place(&vars, *p)?.fields.get(1)?;
+                    out.mov(dst, (len.scalar()?, 0));
+                }
+                Rvalue::Cast(CastKind::Transmute, Operand::Copy(p) | Operand::Move(p), t)
+                    if byte_slice(*t) && place(&vars, *p)?.text =>
+                {
+                    // str::as_bytes preserves both the address and the byte count.
+                    dst.transfer(place(&vars, *p)?, &mut out)?;
+                }
                 Rvalue::Aggregate(k, fields)
                     if matches!(
                         **k,

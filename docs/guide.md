@@ -23,6 +23,10 @@ The [conversion examples](../examples/conversions.rs) use local implementations 
 
 The [compound error examples](../examples/faults.rs) pass records with an offset and an error code through `?`. They include an inlined `From` conversion between two record layouts and a nested `Result<Option<Flagged>, Fault>`. The aggregate back end copies only the fields of the active variant. It preserves the shared storage when `None` is encoded in a Boolean field. The [tests](../tests/native/faults.rs) check all three outcomes of the nested result and which error survives two successive uses of `?`.
 
+The [borrowed string and slice examples](../examples/literals.rs) pass and return a pointer and a 64-bit length using the pinned Rust ABI. On this path each pair uses two of the four incoming argument slots. An empty string has a valid pointer and a length of zero. For `Option<&str>` and `Option<&[T]>`, the null pointer denotes `None`. The back end uses rustc's layout to identify the pointer and avoids reading the inactive length. The [tests](../tests/native/literals.rs) check that borrowed data retains its address, changes made through a returned mutable slice reach the original array, and a slice of zero-sized elements can carry a length greater than 2³².
+
+The length of a string counts UTF-8 bytes. For a slice, it counts elements. Taking `str::as_bytes` preserves both words. The 512-byte literal limit applies to embedded data. Callers may pass longer borrowed strings. These operations do not allocate an owned `String` or `Vec`.
+
 ## Limits of direct generation
 
 - The development back end accepts up to four logical arguments, 128 basic blocks and 512 instructions per function on the general path. Each function can produce up to 32,768 bytes of machine code. CUDA reuses the initial 4 KiB of output space for liveness analysis. If any functions exceed 4 KiB, the GPU totals their lengths and emits only those functions again into a separate allocation of exactly that size. This adds a size check on the host and an extra kernel launch for batches with large functions. The allocator reuses seven registers for temporaries with disjoint lifetimes. When they fill up, it reserves a 536-byte Win64 stack frame with room for 52 further eight-byte values. The [spill tests](../tests/native/spills.rs) check calls, division panics and guard destruction during unwinding. Specialised paths have their own limits. The v0.9.0 release accepts 32 blocks and 96 instructions.
@@ -101,6 +105,7 @@ Export requires a single concrete coroutine with one to three owned `u32` inputs
 | --- | --- |
 | [Scalars](../tests/native/scalars.rs) and [loops](../tests/native/backend.rs) | Arithmetic, floating-point comparisons, slice access, empty inputs and updates through mutable references |
 | [Aggregates](../tests/native/aggregates.rs) | Generic records, nested tuples, fixed arrays, explicit enum tags and selected two-variant layouts that use a spare field value |
+| [Strings and slices](../tests/native/literals.rs) | Literal and borrowed references, optional values, UTF-8 byte lengths and mutable slice returns |
 | [Calls](../tests/native/callbacks.rs) | Recursion, function pointers, virtual dispatch and a panic crossing 64 recursive frames |
 | [Destructors](../tests/native/guards.rs) | Up to three live guards, normal return and six unwind paths |
 | [Futures](../tests/native/futures.rs) | 65,536 inputs, two suspension points, wake counts, cancellation and cleanup after a panic |
