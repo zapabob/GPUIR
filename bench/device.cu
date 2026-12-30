@@ -108,16 +108,19 @@ static bool linked(unsigned pass,Task* states,const Input* data,const std::vecto
     }
     return true;
 }
+#include "scheduler_test.cuh"
 int main(int argc,char** argv) {
     if (argc!=2) return 1;
     constexpr unsigned n=65539, blocks=(n+127)/128;
     std::vector<Row> rows(n);
     std::vector<Event> edges(n);
     std::vector<Snapshot> expected_links(6*n);
+    std::vector<Snapshot> autonomous(6*n);
     FILE* f=nullptr;
     if (fopen_s(&f,argv[1],"rb") || fread(rows.data(),sizeof(Row),n,f)!=n ||
         fread(edges.data(),sizeof(Event),n,f)!=n ||
-        fread(expected_links.data(),sizeof(Snapshot),6*n,f)!=6*n || fgetc(f)!=EOF) return 1;
+        fread(expected_links.data(),sizeof(Snapshot),6*n,f)!=6*n ||
+        fread(autonomous.data(),sizeof(Snapshot),6*n,f)!=6*n || fgetc(f)!=EOF) return 1;
     fclose(f);
     cudaDeviceProp dev{};
     check(cudaGetDeviceProperties(&dev,0));
@@ -163,6 +166,7 @@ int main(int argc,char** argv) {
     printf("%s sm_%d%d matched %u tasks across four scheduling modes and five rounds\n",dev.name,dev.major,dev.minor,n);
     for(unsigned pass=0;pass<8;pass++)
         if(!linked(pass,states,data,edges,expected_links)) return 4;
+    if(!scheduler_test(states,data,edges,autonomous)) return 5;
     check(cudaFree(notify));
     check(cudaFree(cancel)); check(cudaFree(data)); check(cudaFree(states));
     puts("linked queues passed on eight runs with two streams");

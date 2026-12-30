@@ -10,13 +10,14 @@ template<unsigned N> __device__ void store(unsigned char* p,unsigned v) {
 enum Status : unsigned { Ready, Pending, Invalid, Cancelled };
 __device__ unsigned construct(unsigned char*, Input);
 __device__ unsigned resume(unsigned char*, unsigned&, unsigned&);
-__global__ void start(Task* tasks,const Input* inputs,unsigned count) {
-    const unsigned i=blockIdx.x*blockDim.x+threadIdx.x;
-    if(i>=count) return;
-    Task& t=tasks[i];
+__device__ void initialise(Task& t,const Input& input) {
     t={};
     t.scheduled=1;
-    t.status=construct(t.frame,inputs[i]) ? Invalid : Pending;
+    t.status=construct(t.frame,input) ? Invalid : Pending;
+}
+__global__ void start(Task* tasks,const Input* inputs,unsigned count) {
+    const unsigned i=blockIdx.x*blockDim.x+threadIdx.x;
+    if(i<count) initialise(tasks[i],inputs[i]);
 }
 // Only the lane that owns a task can change its frame or wake count.
 // External masks are snapshots for this launch, not concurrent mailboxes.

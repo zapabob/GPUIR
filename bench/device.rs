@@ -1,6 +1,7 @@
 //! Compare CUDA-resident coroutines with a trace from the pinned stock rustc.
 use std::{
     env, fs,
+    io::Read,
     path::Path,
     process::{Command, Output},
 };
@@ -36,9 +37,14 @@ fn main() -> Result<()> {
     let id = std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)?
         .as_millis();
-    let root = env::current_dir()?
-        .join("target/device")
-        .join(id.to_string());
+    let root = match env::var_os("GPUIR_NVME_DIR") {
+        Some(dir) => std::path::PathBuf::from(dir).join("device"),
+        None => env::current_dir()?.join("target/device"),
+    }
+    .join(id.to_string());
+    if !root.is_absolute() {
+        return Err("absolute output path required".into());
+    }
     fs::create_dir_all(&root)?;
     println!("Evidence {}", root.display());
     let src = "examples/device_future.rs";
@@ -56,11 +62,11 @@ fn main() -> Result<()> {
         ))
         .arg("-o")
         .arg(&driver))?;
-    let trace = run(&mut Command::new(driver))?.stdout;
-    if trace.len() != 65539 * (4 + 4 * 5 * 5 + 2 + 6 * 6) * 4 {
+    run(Command::new(driver).stdout(fs::File::create_new(&reference)?))?;
+    if fs::metadata(&reference)?.len() != 65539 * (4 + 4 * 5 * 5 + 2 + 2 * 6 * 6) * 4 {
         return Err("invalid reference trace".into());
     }
-    fs::write(&reference, &trace)?;
+
     let devices = String::from_utf8(
         run(Command::new("nvidia-smi").args(["--query-gpu=uuid,name", "--format=csv,noheader"]))?
             .stdout,
@@ -139,8 +145,23 @@ fn main() -> Result<()> {
             ))
             .arg("-o")
             .arg(&host))?;
-        if run(&mut Command::new(host))?.stdout != trace {
-            return Err("generated Win64 future differs from stock rustc".into());
+        let actual_path = dir.join("host.bin");
+        run(Command::new(host).stdout(fs::File::create_new(&actual_path)?))?;
+        let mut left = fs::File::open(&reference)?;
+        let mut right = fs::File::open(actual_path)?;
+        if left.metadata()?.len() != right.metadata()?.len() {
+            return Err("trace length mismatch".into());
+        }
+        let (mut a, mut b) = ([0u8; 16384], [0u8; 16384]);
+        loop {
+            let len = left.read(&mut a)?;
+            if len == 0 {
+                break;
+            }
+            right.read_exact(&mut b[..len])?;
+            if a[..len] != b[..len] {
+                return Err("generated Win64 future differs from stock rustc".into());
+            }
         }
         let code = fs::read(header)?;
         if previous.as_ref().is_some_and(|p| p != &code) {
@@ -150,7 +171,15 @@ fn main() -> Result<()> {
         let exe = dir.join("step.exe");
         let build = run(Command::new("nvcc")
             .current_dir(&dir)
-            .args(["-std=c++17", "-O2", "-I.", "-Xcompiler", "/utf-8"])
+            .args([
+                "-std=c++17",
+                "-O2",
+                "-I.",
+                "-Xcompiler",
+                "/utf-8",
+                "-Xcompiler",
+                "/Zc:preprocessor",
+            ])
             .arg(format!("-arch=sm_{arch}"))
             .arg(&harness)
             .arg("-o")
@@ -164,6 +193,7 @@ fn main() -> Result<()> {
         )?;
         if !actual.starts_with(&format!("{model} sm_{arch} matched 65539"))
             || !actual.contains("linked queues passed")
+            || !actual.contains("device scheduler passed")
         {
             return Err(actual.into());
         }

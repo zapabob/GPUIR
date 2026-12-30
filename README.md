@@ -19,7 +19,7 @@ Version 0.7.0 adds direct CUDA generation for selected calls, destructors, futur
 
 After installing the pinned toolchain below, run `device-test.cmd` in Command Prompt on a machine with both test cards. This optional path generates a CUDA header alongside the Win64 library. The [example](examples/device_future.rs) takes two owned integers and performs arithmetic between zero, one or two suspension points.
 
-The [runner](bench/device.rs) compiles the header with nvcc. Each task keeps its frame in device memory between launches. A single CUDA thread at a time has exclusive access to the frame. The runner checks 65,539 tasks on each card against a [reference executor](tests/native/device_future.rs) built with ordinary rustc. It compares the result, task state, wake count, poll count and outstanding notification after each of five rounds. It also checks the Win64 library against the same trace. Logs and generated code are under `target\device`.
+The [runner](bench/device.rs) compiles the header with nvcc. Each task keeps its frame in device memory between launches. A single CUDA thread at a time has exclusive access to the frame. The runner checks 65,539 tasks on each card against a [reference executor](tests/native/device_future.rs) built with ordinary rustc. It compares the result, task state, wake count, poll count and outstanding notification after each of five rounds. It also checks the Win64 library against the same trace. Logs and generated code are under `target\device` by default. Set `GPUIR_NVME_DIR` to an existing absolute directory on an NVMe drive to put these files and the reference traces there. The runner compares the two files in chunks.
 
 The [CUDA driver](bench/device.cu) starts each batch with `gpuir::start`. Choose how to continue it.
 
@@ -36,6 +36,34 @@ The [queue implementation](backend/queue.cuh) uses two disjoint buffers. Allocat
 Call `dispatch` once per round and swap the queues. The host can submit several rounds without reading back the queue length. Device code may post events to the next queue from multiple streams. Order producers after the queue has been cleared and before its next consumer using CUDA events. Never write to the queue being consumed.
 
 The linked-task test runs six rounds on each card, with two streams and eight repetitions. It checks queue membership, cancellation, duplicate notifications and the state of every task against a serial Rust executor. The driver submits the rounds. The GPU determines which tasks to poll within each round.
+
+### Run until the queue is empty
+
+On devices that support cooperative launch, [`gpuir::run`](backend/scheduler.cuh) can initialise the tasks and consume several waves in one kernel launch. The GPU swaps the queues after a grid-wide barrier. It stops when the input queue is empty or the wave limit is reached. The poll budget for each task must be positive.
+
+Pass a device pointer to the input for a new batch. For a subsequent launch, keep the same tasks, queues and `Progress` allocation and pass a null input. The low bit of `Progress::waves` selects the next queue. An empty queue may contain no work even when a task is still waiting. Post new events to that queue between launches. Keep both queues exclusive to the cooperative kernel during a launch. The [test](bench/scheduler_test.cuh) checks one launch against individual checkpoints and restarts an idle batch.
+
+### Share work between two different GPUs
+
+The [two-card example](bench/peer.cu) divides 262,147 tasks between two CUDA devices in proportion to their streaming multiprocessor counts. Each card starts its share, exchanges the task frames with the other card and finishes the incoming work. The two cards retain separate memory allocations. This is application-level CUDA scheduling. It does not enable graphics SLI or change the driver.
+
+From Command Prompt, choose an existing directory on a local NVMe drive and expose exactly two CUDA devices. For example, if `D:` is your NVMe volume, run
+
+```bat
+mkdir D:\GPUIR-temp
+set "GPUIR_NVME_DIR=D:\GPUIR-temp"
+call peer-test.cmd
+```
+
+| Mode | Transfer policy |
+| --- | --- |
+| `peer-test.cmd` or `peer-test.cmd nvme` | Require an NVMe file in both directions. |
+| `peer-test.cmd auto` | Query peer access separately for each direction. Use NVMe when the driver reports no access. |
+| `peer-test.cmd direct` | Require CUDA peer access in both directions. Exit with code 3 if unavailable. |
+
+The [transfer code](backend/peer.cuh) uses a temporary file with unbuffered, write-through I/O and deletes it on close. A single 64 KiB pageable window transfers the payload in chunks. CUDA, Windows and the compiler still use host memory. This route does not provide direct GPU-to-storage DMA. The program compares 256 device-computed checksums before using the transferred data. These checks detect many accidental errors but cannot guarantee correct operation on faulty hardware.
+
+The test pair reported no direct peer access in either direction. We verified bidirectional NVMe transfers, refusal of a SATA destination and rejection of a direct-only request. The direct transfer path still needs a compatible pair.
 
 ### Export a header
 

@@ -88,13 +88,14 @@ fn main() -> io::Result<()> {
             assert_ne!(status, 1);
         }
     }
-    linked(&mut out)?;
+    linked(&mut out, true)?;
+    linked(&mut out, false)?;
     out.flush()
 }
 
 // This serial executor deliberately scans every task and uses ordinary
 // arrays for the current and next round. It has no CUDA queue logic.
-fn linked(out: &mut impl Write) -> io::Result<()> {
+fn linked(out: &mut impl Write, external: bool) -> io::Result<()> {
     const N: usize = 65539;
     const WAKE: u32 = 1;
     const CANCEL: u32 = 2;
@@ -115,8 +116,10 @@ fn linked(out: &mut impl Write) -> io::Result<()> {
             _ => (0, WAKE),
         };
         edges.push(edge);
-        out.write_all(&edge.0.to_le_bytes())?;
-        out.write_all(&edge.1.to_le_bytes())?;
+        if external {
+            out.write_all(&edge.0.to_le_bytes())?;
+            out.write_all(&edge.1.to_le_bytes())?;
+        }
     }
     let mut state = vec![[1u32, 0, 0, 0, 1]; N];
     let mut events = vec![WAKE; N];
@@ -155,7 +158,7 @@ fn linked(out: &mut impl Write) -> io::Result<()> {
                 }
             }
         }
-        if round == 1 {
+        if external && round == 1 {
             // External notifications arrive in the same wave as completions.
             for i in 0..N {
                 let id = i / 8 * 8 + if i % 2 == 0 { 6 } else { 7 };
