@@ -3,10 +3,14 @@ use std::io::Write;
 use std::process::{Command, Stdio};
 
 fn generate(uuid: &str, ops: &[[u32; 4]], expected: i32) {
-    let mut words = vec![0xc000_0001, 8, ops.len() as u32, 2, 0, 0];
+    check(uuid, ops, false, expected);
+}
+
+fn check<const N: usize>(uuid: &str, ops: &[[u32; N]], graph: bool, expected: i32) {
+    let mut words = vec![0xc000_0001, 8, ops.len() as u32, 2, graph as u32, 0];
     for op in ops {
         words.extend(op);
-        words.extend([0u32; 8]);
+        words.resize(words.len() + 12 - N, 0);
     }
     let mut child = Command::new(std::env::var_os("GPUIR_NATIVE").unwrap())
         .env("CUDA_VISIBLE_DEVICES", uuid)
@@ -60,6 +64,22 @@ fn main() {
         // Signed division expands far enough to overflow the 4 KiB code buffer
         // even though the request is within the instruction count limit.
         generate(uuid, &[[12, 0, 1, 2]; 48], 3);
+        let branch = [27, 0, 1, 255, 1, 3];
+        let assign = [1, 0, 1, 2, 0, 0];
+        let jump = [26, 0, 255, 255, 4, 0];
+        let ret = [28, 0, 0, 255, 0, 0];
+        check(uuid, &[branch, assign, jump, assign, ret], true, 0);
+        // The second edge can reach the return before local zero is defined.
+        check(uuid, &[branch, assign, jump, jump, ret], true, 3);
+        check(uuid, &[branch, ret], true, 1);
+        check(uuid, &[jump, ret], true, 1);
+        // A use before the first assignment cannot be fixed by a back edge.
+        check(
+            uuid,
+            &[[1, 0, 3, 2], [1, 3, 1, 2], [26, 0, 255, 255]],
+            true,
+            3,
+        );
         println!("{model} passed frame, liveness and stream limits");
     }
 }

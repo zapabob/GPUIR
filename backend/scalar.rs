@@ -278,17 +278,11 @@ fn wide_sequence(body: &Body<'_>) -> Option<Vec<u32>> {
         return None;
     }
     let signed = matches!(t.kind(), ty::Int(_));
-    let mut plan = vec![8, 0, body.arg_count as u32, 0, 0];
-    let mut block = START_BLOCK;
-    // Walk the success edges, which need not follow block numbering. Only
-    // linear chains are safe to flatten without merging local definitions.
-    let mut visited = 0u64;
-    loop {
-        if block.index() >= 64 || visited & (1u64 << block.index()) != 0 {
-            return None;
-        }
-        visited |= 1u64 << block.index();
-        let bb = &body.basic_blocks[block];
+    let mut plan = vec![8, 0, body.arg_count as u32, 1, 0];
+    let mut starts = Vec::new();
+    let mut edges = Vec::new();
+    for bb in body.basic_blocks.iter() {
+        starts.push(plan[1]);
         for stmt in &bb.statements {
             let a = match &stmt.kind {
                 StatementKind::StorageLive(_)
@@ -316,6 +310,25 @@ fn wide_sequence(body: &Body<'_>) -> Option<Vec<u32>> {
                             }
                         }
                         BinOp::Eq => 14,
+                        BinOp::Ne => 17,
+                        BinOp::Lt | BinOp::Le | BinOp::Gt | BinOp::Ge => {
+                            let relation = match op {
+                                BinOp::Lt => 18,
+                                BinOp::Le => 19,
+                                BinOp::Gt => 20,
+                                _ => 21,
+                            };
+                            let is_signed = signed
+                                && match &args.0 {
+                                    Operand::Constant(c) => c.const_.ty() == t,
+                                    _ => {
+                                        body.local_decls
+                                            [Local::from_usize(operand(&args.0)?.0 as usize)]
+                                        .ty == t
+                                    }
+                                };
+                            relation + 4 * u32::from(is_signed)
+                        }
                         _ => wide_op(*op, signed)?,
                     },
                     wide_source(&args.0)?,
@@ -347,8 +360,36 @@ fn wide_sequence(body: &Body<'_>) -> Option<Vec<u32>> {
             plan[1] += 1;
         }
         match &bb.terminator.kind {
-            TerminatorKind::Return => break,
-            TerminatorKind::Goto { target, .. } => block = *target,
+            TerminatorKind::Return => {
+                plan.extend([28, 0, 0, 255, 0, 0, 0, 0, 0, 0, 0, 0]);
+                plan[1] += 1;
+            }
+            TerminatorKind::Goto { target, .. } => {
+                edges.push((plan.len() + 4, *target));
+                plan.extend([26, 0, 255, 255, 0, 0, 0, 0, 0, 0, 0, 0]);
+                plan[1] += 1;
+            }
+            TerminatorKind::SwitchInt { discr, targets } => {
+                let source = operand(discr)?.0;
+                if source >= 64 {
+                    return None;
+                }
+                // A miss tries the next case. The last miss jumps to otherwise.
+                let first = plan[1];
+                for (value, target) in targets.iter() {
+                    if plan[1] >= 48 {
+                        return None;
+                    }
+                    edges.push((plan.len() + 4, target));
+                    plan.extend([27, 0, source, 255, 0, plan[1] + 1, 0, 0]);
+                    plan.extend((0..4).map(|i| (value >> (32 * i)) as u32));
+                    plan[1] += 1;
+                }
+                if first == plan[1] {
+                    return None;
+                }
+                edges.push((plan.len() - 7, targets.otherwise()));
+            }
             TerminatorKind::Assert {
                 cond,
                 expected: false,
@@ -370,13 +411,20 @@ fn wide_sequence(body: &Body<'_>) -> Option<Vec<u32>> {
                 }
                 let pos = bb.terminator.source_info.span.source_callsite().lo().0;
                 plan.extend([15, flag, flag, 255, 0, 0, 0, 0, kind, pos, 0, 0]);
-                plan[1] += 1;
-                block = *target;
+                edges.push((plan.len() + 4, *target));
+                plan.extend([26, 0, 255, 255, 0, 0, 0, 0, 0, 0, 0, 0]);
+                plan[1] += 2;
             }
             _ => return None,
         }
+        if plan[1] > 48 {
+            return None;
+        }
     }
-    (plan[1] > 0 && plan[plan.len() - 11] == 0).then_some(plan)
+    for (pos, target) in edges {
+        plan[pos] = *starts.get(target.index())?;
+    }
+    Some(plan)
 }
 
 fn wide_leaf(body: &Body<'_>, bb: &BasicBlockData<'_>) -> Option<Vec<u32>> {

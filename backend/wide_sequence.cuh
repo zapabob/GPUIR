@@ -11,21 +11,71 @@ __device__ void wide_load(bool rhs,unsigned local,const unsigned* bits,const uns
     }
 }
 
-__device__ bool wide_sequence(Plan p,const unsigned* stream) {
-    Live after[48],live=1; // local zero is the result
-    for (unsigned i=p.a;i--;) {
-        const unsigned* s=stream+12*i;
-        after[i]=live;
-        live=(live & ~local_bit(s[1])) | local_bit(s[2]) | local_bit(s[3]);
+// Resolve loop-carried uses before assigning one stable location per local.
+__device__ bool wide_slots(Plan p,const unsigned* stream,unsigned* slots,Live* after) {
+    Live in[49]={},conflict[64]={};
+    in[p.a]=p.c?0:1;
+    bool changed=true;
+    for (unsigned pass=0;pass<=p.a && changed;pass++) {
+        changed=false;
+        for (unsigned i=p.a;i--;) {
+            const unsigned* s=stream+12*i;
+            Live out=in[i+1];
+            if (s[0]==26) out=in[s[4]];
+            if (s[0]==27) out=in[s[4]]|in[s[5]];
+            if (s[0]==28) out=0;
+            Live def=s[0]<26 && s[0]!=15 ? local_bit(s[1]) : 0;
+            Live next=(out&~def)|local_bit(s[2])|local_bit(s[3]);
+            if (next!=in[i]) {in[i]=next;changed=true;}
+            after[i]=out;
+            if (out&def) conflict[s[1]]|=out&~def;
+        }
     }
-    unsigned slots[64]={};
-    slots[2]=1;
+    // Any other live-in would read an uninitialised slot on some path.
+    if (changed || (in[0]&~(p.b==1?2ULL:6ULL))) return false;
+    slots[1]=0; slots[2]=1;
+    Live assigned=p.b==1?2:6;
+    for (unsigned v=0;v<64;v++) {
+        if (assigned&local_bit(v)) continue;
+        unsigned avail=0x7f;
+        for (Live rest=assigned;rest;rest&=rest-1) {
+            unsigned j=__ffsll(rest)-1;
+            if ((conflict[v]&local_bit(j)) || (conflict[j]&local_bit(v)))
+                avail&=~(1u<<slots[j]);
+        }
+        if (!avail) return false;
+        slots[v]=__ffs(avail)-1;
+        assigned|=local_bit(v);
+    }
+    return true;
+}
+
+__device__ void wide_compare(unsigned op) {
+    // Equal upper halves always require an unsigned low-half comparison.
+    const unsigned cc[]={0x92,0x96,0x97,0x93,0x9c,0x9e,0x9f,0x9d};
+    emit(0x4c,0x39,0xca,0x74,5,0x0f,cc[op-18],0xc0,0xeb,6);
+    emit(0x4c,0x39,0xc1,0x0f,cc[(op-18)&3],0xc0);
+    emit(0x0f,0xb6,0xc0,0x31,0xd2);
+}
+
+__device__ bool wide_sequence(Plan p,const unsigned* stream) {
+    Live after[48];
+    unsigned slots[64],offset[48],fix[48];
+    if (!wide_slots(p,stream,slots,after)) return false;
     emit(0x48,0x83,0xec,120);
     emit(0x48,0x89,0x4c,0x24,0,0x48,0x89,0x54,0x24,8);
     if (p.b==2) emit(0x4c,0x89,0x44,0x24,16,0x4c,0x89,0x4c,0x24,24);
     for (unsigned i=0;i<p.a;i++) {
         const unsigned* s=stream+12*i;
+        offset[i]=size;
+        if (s[0]==26) {
+            byte(0xe9);fix[i]=size;imm(0);continue;
+        }
         wide_load(false,s[2],s+4,slots);
+        if (s[0]==28) {
+            emit(0x48,0x89,0xc8,0x48,0x83,0xc4,120,0xc3);
+            continue;
+        }
         if (s[0]==15) {
             // assert(!cond). Its successor keeps all previously live slots.
             emit(0x84,0xc9,0x74,12);
@@ -33,22 +83,31 @@ __device__ bool wide_sequence(Plan p,const unsigned* stream) {
             continue;
         }
         wide_load(true,s[3],s+8,slots);
-        if (s[0]==14) {
+        if (s[0]==27) {
+            emit(0x4c,0x31,0xc1,0x4c,0x31,0xca,0x48,0x09,0xd1);
+            emit(0x0f,0x84);fix[i]=size;imm(0);byte(0xe9);imm(0);
+            continue;
+        }
+        if (s[0]>=18) wide_compare(s[0]);
+        else if (s[0]==14 || s[0]==17) {
             // Equality over both halves, with a canonical zero-extended bool.
             emit(0x4c,0x31,0xc1,0x4c,0x31,0xca,0x48,0x09,0xd1);
-            emit(0x0f,0x94,0xc0,0x0f,0xb6,0xc0,0x31,0xd2);
+            emit(0x0f,s[0]==14?0x94:0x95,0xc0,0x0f,0xb6,0xc0,0x31,0xd2);
         } else if (s[0]>=10) wide_div(s[0]>=12,s[0]&1,true);
         else wide(s[0]);
         if (i+1==p.a || !(after[i]&local_bit(s[1]))) continue;
-        // Both sources are in registers. Reuse a dying source even for x=x+y.
-        unsigned free_slots=0x7f;
-        for (Live rest=after[i]&~local_bit(s[1]);rest;rest&=rest-1)
-            free_slots &= ~(1u<<slots[__ffsll(rest)-1]);
-        if (!free_slots) return false;
-        unsigned slot=__ffs(free_slots)-1;
-        slots[s[1]]=slot;
+        unsigned slot=slots[s[1]];
         emit(0x48,0x89,0x44,0x24,16*slot,0x48,0x89,0x54,0x24,16*slot+8);
     }
-    emit(0x48,0x83,0xc4,120,0xc3);
+    if (!p.c) emit(0x48,0x83,0xc4,120,0xc3);
+    if (size>sizeof(data)) return false;
+    for (unsigned i=0;i<p.a;i++) {
+        const unsigned* s=stream+12*i;
+        if (s[0]!=26 && s[0]!=27) continue;
+        for (unsigned j=0;j<(s[0]==27?2u:1u);j++) {
+            unsigned at=fix[i]+5*j, delta=offset[s[4+j]]-at-4;
+            for (unsigned k=0;k<4;k++) data[at+k]=uint8_t(delta>>(8*k));
+        }
+    }
     return true;
 }

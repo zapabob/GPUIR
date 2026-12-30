@@ -3,6 +3,31 @@ fn check(a: u128, b: u128) {
     assert_eq!(catch_unwind(|| wide::quotient(a, b)).ok(), a.checked_div(b));
     assert_eq!(catch_unwind(|| wide::residue(a, b)).ok(), a.checked_rem(b));
     let (x, y) = (a as i128, b as i128);
+    assert_eq!(wide::guarded(a, b), a.checked_div(b).unwrap_or(a));
+    let chosen = if x < y { x.wrapping_mul(y) } else { x ^ y };
+    assert_eq!(wide::choose(x, y), chosen.wrapping_add(x));
+    assert_eq!(wide::distances(a, b), a.abs_diff(b));
+    assert_eq!(
+        wide::classify(a, b),
+        match a {
+            0 => b,
+            0x10000000000000000 => !b,
+            u128::MAX => b.wrapping_add(1),
+            _ => a ^ b,
+        }
+    );
+    let mut term = a;
+    let mut total = 0u128;
+    let n = b & 31;
+    for i in 0..n {
+        total = if term & 1 == 0 {
+            total.wrapping_add(term)
+        } else {
+            total ^ term
+        };
+        term = term.wrapping_mul(3).wrapping_add(i);
+    }
+    assert_eq!(wide::series(a, n), total);
     let d = b ^ 1;
     assert_eq!(
         catch_unwind(|| wide::combined(a, b)).ok(),

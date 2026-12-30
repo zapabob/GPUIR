@@ -182,18 +182,24 @@ int main() {
     for (auto& p:input) {
         if (fread(&p,sizeof(Plan),1,stdin)!=1 || p.kind<1 || p.kind>8) return 1;
         if (p.kind==8) {
-            if (!extended || !p.a || p.a>48 || !p.b || p.b>2) return 1;
+            if (!extended || !p.a || p.a>48 || !p.b || p.b>2 || p.c>1) return 1;
             p.op=static_cast<unsigned>(words.size());
             words.resize(p.op+12*p.a);
             unsigned* s=words.data()+p.op;
             if (fread(s,12*sizeof(unsigned),p.a,stdin)!=p.a) return 1;
             Live defined=p.b==1 ? 2 : 6;
             for (unsigned j=0;j<p.a;++j,s+=12) {
-                if (!s[0] || s[0]>15 || s[1]>=64 || (j+1==p.a && s[1]!=0)) return 1;
+                if (!s[0] || s[0]==16 || s[0]>28 || s[1]>=64) return 1;
+                if (!p.c && (s[0]>=26 || (j+1==p.a && s[1]!=0))) return 1;
+                if (p.c && j+1==p.a && s[0]<26) return 1;
+                if (s[0]==26 && (s[4]>=p.a || s[2]!=255)) return 1;
+                if (s[0]==27 && (s[4]>=p.a || s[5]>=p.a || s[2]>=64)) return 1;
+                if (s[0]==28 && s[2]!=0) return 1;
+                if (s[0]>=26 && s[3]!=255) return 1;
                 if (s[0]==15 && (s[1]!=s[2] || s[3]!=255 || j+1==p.a ||
                     (s[8]!=26 && s[8]!=27 && s[8]!=43 && s[8]!=44))) return 1;
                 for (unsigned k=2;k<4;k++)
-                    if (s[k]!=255 && (s[k]>=64 || !(defined&(1ULL<<s[k])))) return 1;
+                    if (s[k]!=255 && (s[k]>=64 || (!p.c && !(defined&(1ULL<<s[k]))))) return 1;
                 defined|=1ULL<<s[1];
             }
             continue;

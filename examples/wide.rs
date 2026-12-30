@@ -1,5 +1,50 @@
 #![no_std]
 #[inline(never)]
+pub fn guarded(a: u128, b: u128) -> u128 {
+    if b == 0 {
+        a
+    } else {
+        a / b
+    }
+}
+#[inline(never)]
+pub fn choose(a: i128, b: i128) -> i128 {
+    let m = if a < b { a.wrapping_mul(b) } else { a ^ b };
+    m.wrapping_add(a)
+}
+#[inline(never)]
+pub fn distances(a: u128, b: u128) -> u128 {
+    if a >= b {
+        a.wrapping_sub(b)
+    } else {
+        b.wrapping_sub(a)
+    }
+}
+#[inline(never)]
+pub fn series(mut x: u128, n: u128) -> u128 {
+    let mut i = 0u128;
+    let mut total = 0u128;
+    while i < n {
+        if x & 1 == 0 {
+            total = total.wrapping_add(x)
+        } else {
+            total ^= x;
+        }
+        x = x.wrapping_mul(3).wrapping_add(i);
+        i = i.wrapping_add(1);
+    }
+    total
+}
+#[inline(never)]
+pub fn classify(x: u128, y: u128) -> u128 {
+    match x {
+        0 => y,
+        0x10000000000000000 => !y,
+        u128::MAX => y.wrapping_add(1),
+        _ => x ^ y,
+    }
+}
+#[inline(never)]
 pub fn add(a: u128, b: u128) -> u128 {
     a + b
 }
