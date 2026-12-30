@@ -1,4 +1,123 @@
 #![no_std]
+// With the return place this occupies every bit of the CUDA liveness mask.
+#[allow(clippy::too_many_arguments)]
+#[inline(never)]
+pub fn last_word(
+    _a1: u128,
+    _a2: u128,
+    _a3: u128,
+    _a4: u128,
+    _a5: u128,
+    _a6: u128,
+    _a7: u128,
+    _a8: u128,
+    _a9: u128,
+    _a10: u128,
+    _a11: u128,
+    _a12: u128,
+    _a13: u128,
+    _a14: u128,
+    _a15: u128,
+    _a16: u128,
+    _a17: u128,
+    _a18: u128,
+    _a19: u128,
+    _a20: u128,
+    _a21: u128,
+    _a22: u128,
+    _a23: u128,
+    _a24: u128,
+    _a25: u128,
+    _a26: u128,
+    _a27: u128,
+    _a28: u128,
+    _a29: u128,
+    _a30: u128,
+    _a31: u128,
+    _a32: u128,
+    _a33: u128,
+    _a34: u128,
+    _a35: u128,
+    _a36: u128,
+    _a37: u128,
+    _a38: u128,
+    _a39: u128,
+    _a40: u128,
+    _a41: u128,
+    _a42: u128,
+    _a43: u128,
+    _a44: u128,
+    _a45: u128,
+    _a46: u128,
+    _a47: u128,
+    _a48: u128,
+    _a49: u128,
+    _a50: u128,
+    _a51: u128,
+    _a52: u128,
+    _a53: u128,
+    _a54: u128,
+    _a55: u128,
+    _a56: u128,
+    _a57: u128,
+    _a58: u128,
+    _a59: u128,
+    _a60: u128,
+    _a61: u128,
+    _a62: u128,
+    last: u128,
+) -> u128 {
+    last
+}
+#[inline(never)]
+pub fn triple(a: u128, b: u128, c: u128) -> u128 {
+    a.wrapping_mul(b).wrapping_add(c)
+}
+#[inline(never)]
+pub fn split_pair(a: u128, b: u64, c: u128, d: i16) -> u128 {
+    a.wrapping_sub(c) ^ ((b as u128) << 64) ^ d as u128
+}
+#[inline(never)]
+pub fn stack_mix(a: i8, b: i32, c: u16, d: i128, e: i64, f: u128, g: u8) -> i128 {
+    let small = (a as i128).wrapping_mul(b as i128).wrapping_add(c as i128);
+    d.wrapping_mul(small).wrapping_add(e as i128) ^ (f as i128) ^ (g as i128)
+}
+#[inline(never)]
+pub fn update(a: u128, b: u128, mut x: u128, mut n: u32) -> u128 {
+    while n != 0 {
+        x = x.wrapping_mul(a).wrapping_add(b);
+        n = n.wrapping_sub(1);
+    }
+    x
+}
+#[inline(never)]
+pub fn divide_sum(a: u128, b: u128, c: u128) -> u128 {
+    let value = a.wrapping_add(b);
+    value / c
+}
+#[allow(clippy::too_many_arguments)]
+#[inline(never)]
+pub fn many(
+    a: u128,
+    b: u128,
+    c: u128,
+    d: u128,
+    e: u128,
+    f: u128,
+    g: u128,
+    h: u128,
+    i: u128,
+    j: u128,
+    k: u128,
+    l: u128,
+) -> u128 {
+    a.wrapping_mul(b)
+        ^ c.wrapping_sub(d)
+        ^ e.wrapping_mul(f)
+        ^ g.wrapping_add(h)
+        ^ i.wrapping_sub(j)
+        ^ k.wrapping_mul(l)
+}
 #[inline(never)]
 pub fn prefix(a: i32, b: u128) -> u128 {
     (a as u128).wrapping_add(b)

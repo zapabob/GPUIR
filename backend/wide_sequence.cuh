@@ -1,9 +1,38 @@
+// The first four words are saved in the caller's Win64 home space. The
+// remaining words follow it, even when a pair straddles the register boundary.
+__device__ void wide_incoming(bool rhs,unsigned location) {
+    unsigned type=location>>16,off=location&65535;
+    if (!type) {
+        emit(rhs?0x4c:0x48,0x8b,rhs?0x84:0x8c,0x24);imm(off);
+        emit(rhs?0x4c:0x48,0x8b,rhs?0x8c:0x94,0x24);imm(off+8);
+        return;
+    }
+    // Extend directly into the operand pair without disturbing the other pair.
+    unsigned width=(type-1)&3;
+    bool sign=type>4;
+    if (width<2) emit(0x48,0x0f,(sign?0xbe:0xb6)+width);
+    else if (width==2 && !sign) byte(0x8b);
+    else emit(0x48,width==2?0x63:0x8b);
+    emit(0x84,0x24);imm(off);
+    if (rhs) {
+        emit(0x49,0x89,0xc0);
+        if (sign) emit(0x49,0x89,0xc1,0x49,0xc1,0xf9,63);
+        else emit(0x45,0x31,0xc9);
+    } else {
+        emit(0x48,0x89,0xc1);
+        if (sign) emit(0x48,0x99);
+        else emit(0x31,0xd2);
+    }
+}
+
 // Each instruction carries two local numbers or 128-bit literals (slot 255).
 // The seven pairs fit the same 120-byte frame as the scalar unwind records.
 __device__ void wide_load(bool rhs,unsigned local,const unsigned* bits,const unsigned* slots) {
     if (local==255) {
         emit(rhs?0x49:0x48,rhs?0xb8:0xb9); imm(bits[0]); imm(bits[1]);
         emit(rhs?0x49:0x48,rhs?0xb9:0xba); imm(bits[2]); imm(bits[3]);
+    } else if (slots[local]>=128) {
+        wide_incoming(rhs,slots[local]);
     } else {
         unsigned off=slots[local]*16;
         emit(rhs?0x4c:0x48,0x8b,rhs?0x44:0x4c,0x24,off);
@@ -33,11 +62,28 @@ __device__ bool wide_slots(Plan p,const unsigned* stream,unsigned* slots,Live* a
         }
     }
     // Any other live-in would read an uninitialised slot on some path.
-    if (changed || (in[0]&~(p.b==1?2ULL:6ULL))) return false;
-    slots[1]=0; slots[2]=1;
-    Live assigned=p.b==1?2:6;
+    Live args=(~0ULL>>(63-p.b))&~1ULL;
+    if (changed || (in[0]&~args)) return false;
+    Live assigned=args, incoming=0;
+    if (p.c==2) {
+        // Only arguments assigned by MIR need local storage. Mutable inputs
+        // live at entry must have distinct slots before the first instruction.
+        incoming=args;
+        for (unsigned i=0;i<p.a;i++) {
+            const unsigned* s=stream+12*i;
+            if (s[0]<26 && s[0]!=15) incoming&=~local_bit(s[1]&255);
+        }
+        unsigned off=128;
+        for (unsigned v=1;v<=p.b;v++) {
+            unsigned type=stream[12*p.a+v-1];
+            if (incoming&local_bit(v)) slots[v]=off|(type<<16);
+            else conflict[v]|=args&~local_bit(v);
+            off+=type?8:16;
+        }
+        assigned=0;
+    } else {slots[1]=0; slots[2]=1;}
     for (unsigned v=0;v<64;v++) {
-        if (assigned&local_bit(v)) continue;
+        if ((assigned|incoming)&local_bit(v)) continue;
         unsigned avail=0x7f;
         for (Live rest=assigned;rest;rest&=rest-1) {
             unsigned j=__ffsll(rest)-1;
@@ -83,20 +129,37 @@ __device__ bool wide_sequence(Plan p,const unsigned* stream) {
     unsigned slots[64],offset[48],fix[48];
     if (!wide_slots(p,stream,slots,after)) return false;
     emit(0x48,0x83,0xec,120);
-    unsigned first=(p.c>>8)&255,second=p.c>>16;
-    // A narrow first argument leaves RDX available to the second argument.
-    // Save it before CQO or XOR EDX,EDX can overwrite it.
-    if (p.b==2) {
-        if (first) emit(0x48,0x89,0x54,0x24,16,0x4c,0x89,0x44,0x24,24);
-        else emit(0x4c,0x89,0x44,0x24,16,0x4c,0x89,0x4c,0x24,24);
-    }
-    emit(0x48,0x89,0xc8);
-    wide_normalise(first);
-    wide_store(0);
-    if (second) {
-        emit(0x48,0x8b,0x44,0x24,16);
-        wide_normalise(second);
-        wide_store(1);
+    if (p.c==2) {
+        emit(0x48,0x89,0x8c,0x24);imm(128);
+        emit(0x48,0x89,0x94,0x24);imm(136);
+        emit(0x4c,0x89,0x84,0x24);imm(144);
+        emit(0x4c,0x89,0x8c,0x24);imm(152);
+        unsigned off=128;
+        for (unsigned v=1;v<=p.b;v++) {
+            unsigned type=stream[12*p.a+v-1];
+            if (slots[v]<7) {
+                wide_incoming(false,off|(type<<16));
+                emit(0x48,0x89,0xc8);
+                wide_store(slots[v]);
+            }
+            off+=type?8:16;
+        }
+    } else {
+        unsigned first=(p.c>>8)&255,second=p.c>>16;
+        // A narrow first argument leaves RDX available to the second argument.
+        // Save it before CQO or XOR EDX,EDX can overwrite it.
+        if (p.b==2) {
+            if (first) emit(0x48,0x89,0x54,0x24,16,0x4c,0x89,0x44,0x24,24);
+            else emit(0x4c,0x89,0x44,0x24,16,0x4c,0x89,0x4c,0x24,24);
+        }
+        emit(0x48,0x89,0xc8);
+        wide_normalise(first);
+        wide_store(0);
+        if (second) {
+            emit(0x48,0x8b,0x44,0x24,16);
+            wide_normalise(second);
+            wide_store(1);
+        }
     }
     for (unsigned i=0;i<p.a;i++) {
         const unsigned* s=stream+12*i;

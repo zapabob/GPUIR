@@ -45,7 +45,9 @@ impl Sites {
             let framed = program[0] == 8;
             let branch = if framed { 0xe8 } else { 0xe9 };
             let checks: Vec<_> = if framed {
-                program[5..]
+                program
+                    .get(5..5 + 12 * program[1] as usize)
+                    .ok_or(Error::other("truncated wide sequence"))?
                     .as_chunks::<12>()
                     .0
                     .iter()

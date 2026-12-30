@@ -16,6 +16,10 @@ fn check_types<const N: usize>(uuid: &str, ops: &[[u32; N]], abi: u32, expected:
         words.extend(op);
         words.resize(words.len() + 12 - N, 0);
     }
+    run(uuid, words, expected);
+}
+
+fn run(uuid: &str, words: Vec<u32>, expected: i32) {
     let mut child = Command::new(std::env::var_os("GPUIR_NATIVE").unwrap())
         .env("CUDA_VISIBLE_DEVICES", uuid)
         .stdin(Stdio::piped())
@@ -72,6 +76,20 @@ fn main() {
         let assign = [1, 0, 1, 2, 0, 0];
         let jump = [26, 0, 255, 255, 4, 0];
         let ret = [28, 0, 0, 255, 0, 0];
+        // Extended signatures use a trailing type table. The return place
+        // reserves local zero, leaving at most 63 argument positions.
+        for (count, types, expected) in [
+            (3, vec![0, 0], 1),
+            (3, vec![0, 0, 9], 1),
+            (63, vec![0; 63], 0),
+            (64, vec![0; 64], 1),
+        ] {
+            let mut request = vec![0xc000_0001, 8, 2, count, 2, 0];
+            request.extend([1, 0, 1, count, 0, 0, 0, 0, 0, 0, 0, 0]);
+            request.extend([28, 0, 0, 255, 0, 0, 0, 0, 0, 0, 0, 0]);
+            request.extend(types);
+            run(uuid, request, expected);
+        }
         // Width tags are bytes. Invalid values must not alias valid slots.
         check_types(uuid, &[assign, ret], 1 | (8 << 8) | (8 << 16), 0);
         check_types(uuid, &[assign, ret], 1 | (9 << 8), 1);

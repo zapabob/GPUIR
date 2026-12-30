@@ -224,12 +224,12 @@ fn wide_division(body: &Body<'_>) -> Option<Vec<u32>> {
 // Rust on the pinned Win64 target passes each 128-bit integer in two GPRs.
 pub fn wide_integer(body: &Body<'_>) -> Option<Vec<u32>> {
     let t = body.return_ty();
-    if !matches!(body.arg_count, 1 | 2)
+    if !(1..=63).contains(&body.arg_count)
         || !body.local_decls.iter().any(|d| wide_type(d.ty) == Some(0))
     {
         return None;
     }
-    if wide_type(t)? != 0 || body.local_decls[Local::from_usize(1)].ty != t {
+    if body.arg_count > 2 || wide_type(t)? != 0 || body.local_decls[Local::from_usize(1)].ty != t {
         return wide_sequence(body);
     }
     if body.basic_blocks.len() != 1 {
@@ -306,10 +306,14 @@ fn wide_sequence(body: &Body<'_>) -> Option<Vec<u32>> {
         .iter()
         .map(|d| wide_type(d.ty))
         .collect::<Option<Vec<_>>>()?;
-    let mut abi = 1;
-    for a in body.args_iter() {
-        abi |= types[a.index()] << (8 * a.index());
-    }
+    // Keep the compact one- and two-argument format. Larger signatures
+    // carry one validated type per argument following the instruction stream.
+    let abi = if body.arg_count > 2 {
+        2
+    } else {
+        body.args_iter()
+            .fold(1, |word, a| word | (types[a.index()] << (8 * a.index())))
+    };
     let mut plan = vec![8, 0, body.arg_count as u32, abi, 0];
     let mut starts = Vec::new();
     let mut edges = Vec::new();
@@ -459,6 +463,9 @@ fn wide_sequence(body: &Body<'_>) -> Option<Vec<u32>> {
     }
     for (pos, target) in edges {
         plan[pos] = *starts.get(target.index())?;
+    }
+    if abi == 2 {
+        plan.extend_from_slice(&types[1..=body.arg_count]);
     }
     Some(plan)
 }

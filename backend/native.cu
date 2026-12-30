@@ -182,12 +182,19 @@ int main() {
     for (auto& p:input) {
         if (fread(&p,sizeof(Plan),1,stdin)!=1 || p.kind<1 || p.kind>8) return 1;
         if (p.kind==8) {
-            if (!extended || !p.a || p.a>48 || !p.b || p.b>2) return 1;
-            if (p.c && ((p.c&255)!=1 || ((p.c>>8)&255)>8 || (p.c>>16)>(p.b==2?8u:0u))) return 1;
+            if (!extended || !p.a || p.a>48 || !p.b || p.b>63) return 1;
+            const unsigned extra=p.c==2?p.b:0;
+            if (!extra && (p.b>2 || (p.c && ((p.c&255)!=1 || ((p.c>>8)&255)>8 ||
+                (p.c>>16)>(p.b==2?8u:0u))))) return 1;
             p.op=static_cast<unsigned>(words.size());
-            words.resize(p.op+12*p.a);
+            words.resize(p.op+12*p.a+extra);
             unsigned* s=words.data()+p.op;
             if (fread(s,12*sizeof(unsigned),p.a,stdin)!=p.a) return 1;
+            if (extra) {
+                unsigned* types=s+12*p.a;
+                if (fread(types,sizeof(unsigned),extra,stdin)!=extra) return 1;
+                for (unsigned j=0;j<extra;j++) if (types[j]>8) return 1;
+            }
             Live defined=p.b==1 ? 2 : 6;
             for (unsigned j=0;j<p.a;++j,s+=12) {
                 if (!s[0] || s[0]==16 || s[0]>28 || (s[1]&255)>=64 || (s[1]>>8)>8) return 1;

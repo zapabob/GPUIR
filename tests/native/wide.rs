@@ -1,4 +1,34 @@
 fn mixed(a: u128, b: u128) {
+    let c = a.rotate_left(57) ^ b.rotate_right(29);
+    assert_eq!(wide::triple(a, b, c), a.wrapping_mul(b).wrapping_add(c));
+    assert_eq!(
+        wide::split_pair(a, b as u64, c, a as i16),
+        a.wrapping_sub(c) ^ (b << 64) ^ a as i16 as u128
+    );
+    let small = (a as i8 as i128) * (b as i32 as i128) + c as u16 as i128;
+    let d = c as i128;
+    let e = b as i64;
+    let g = (c >> 56) as u8;
+    assert_eq!(
+        wide::stack_mix(a as i8, b as i32, c as u16, d, e, a, g),
+        d.wrapping_mul(small).wrapping_add(e as i128) ^ a as i128 ^ g as i128
+    );
+    let n = b as u32 & 15;
+    let mut x = c;
+    for _ in 0..n {
+        x = x.wrapping_mul(a).wrapping_add(b);
+    }
+    assert_eq!(wide::update(a, b, c, n), x);
+    assert_eq!(wide::divide_sum(a, b, c | 1), a.wrapping_add(b) / (c | 1));
+    assert_eq!(
+        wide::many(a, b, c, !a, !b, !c, b, a, !a, c, !b, a),
+        a.wrapping_mul(b)
+            ^ c.wrapping_sub(!a)
+            ^ (!b).wrapping_mul(!c)
+            ^ b.wrapping_add(a)
+            ^ (!a).wrapping_sub(c)
+            ^ (!b).wrapping_mul(a)
+    );
     assert_eq!(
         wide::prefix(a as i32, b),
         (a as i32 as u128).wrapping_add(b)
@@ -147,6 +177,15 @@ fn check_shift(a: u128, count: u32) {
     );
 }
 fn main() {
+    let marker = 0x8fedcba987654321123456789abcdef0u128;
+    assert_eq!(
+        wide::last_word(
+            1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17, 18, 19, 20, 21, 22, 23, 24,
+            25, 26, 27, 28, 29, 30, 31, 32, 33, 34, 35, 36, 37, 38, 39, 40, 41, 42, 43, 44, 45, 46,
+            47, 48, 49, 50, 51, 52, 53, 54, 55, 56, 57, 58, 59, 60, 61, 62, marker
+        ),
+        marker
+    );
     for width in [8, 16, 32, 64] {
         let sign = 1u128 << (width - 1);
         for a in [sign - 1, sign, sign + 1, sign * 2 - 1, sign * 2] {
@@ -197,9 +236,10 @@ fn main() {
         check(a, (x as u32 | 1) as u128);
     }
     assert!(std::panic::catch_unwind(|| wide::successive(i128::MIN, -2)).is_err());
+    assert!(std::panic::catch_unwind(|| wide::divide_sum(13, 8, 0)).is_err());
     std::panic::set_hook(hook);
     let panics = PANICS.lock().unwrap();
-    assert_eq!(panics.len(), 60);
+    assert_eq!(panics.len(), 61);
     for (detail, file, line) in panics.iter() {
         assert!(file.replace('\\', "/").ends_with("examples/wide.rs"));
         let source = include_str!("../../examples/wide.rs")
@@ -209,7 +249,8 @@ fn main() {
             .trim();
         assert!(matches!(
             source,
-            "value / divisor"
+            "value / c"
+                | "value / divisor"
                 | "value % divisor"
                 | "let q = a.wrapping_mul(b) / d;"
                 | "let q = a / b;"
@@ -231,5 +272,5 @@ fn main() {
             .count(),
         4
     );
-    println!("65536 full-width and 65536 small-divisor pairs, 49 boundary pairs and 60 located panics passed");
+    println!("65536 full-width and 65536 small-divisor pairs, 49 boundary pairs and 61 located panics passed");
 }
