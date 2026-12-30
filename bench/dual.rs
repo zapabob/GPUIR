@@ -32,6 +32,7 @@ fn check(dir: &Path, uuid: &str, name: &str, arch: &str) -> Result<()> {
         ("integer_checks", "integer_checks", 8),
         ("wide", "wide", 48),
         ("wide_flow", "wide_flow", 2),
+        ("literals", "literals", 2),
         ("callbacks", "callbacks", 7),
         ("guards", "guards", 6),
         ("futures", "futures", 8),
@@ -179,6 +180,7 @@ fn check(dir: &Path, uuid: &str, name: &str, arch: &str) -> Result<()> {
         let expected = match case {
             "aggregates"=>"65536 by-value aggregate cases passed",
             "faults"=>"65536 compound error cases passed",
+            "literals"=>"65537 static string and optional tuple cases passed",
             "wide_flow"=>"65536 wide switch and loop cases passed",
             "spills"=>"65536 spill cases and four unwinds passed",
             "arms"=>"65536 enum moves and 41-way matches passed",

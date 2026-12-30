@@ -134,6 +134,16 @@ __device__ void scalar(Plan p,const unsigned* stream,unsigned* offsets,bool spil
                 emit(0x4c,0x8d,0x05);imm(0);byte(frame?0xe8:0xe9);
                 sites[site_count++]=size;imm(0);continue;
             }
+            if (op==51) {
+                // RIP-relative address of read-only UTF-8 data after the jump.
+                emit(0x48,0x8d,0x05);imm(5);
+                byte(0xe9);imm(s[4]);
+                for (unsigned j=0;j<s[4];j+=8) {
+                    const auto chunk=stream+8*(++i);
+                    for (unsigned k=0;k<chunk[6];k++) byte(chunk[4+k/4]>>(8*(k%4)));
+                }
+                store_slot(d,0);continue;
+            }
             if (op==29) {
                 for (unsigned j=0;j<s[6];j++) byte(s[4+j/4]>>(8*(j%4)));
                 continue;

@@ -144,6 +144,23 @@ if errorlevel 1 exit /b 1
 
 The export checks the helper tree at Strata's committed HEAD against the pinned tree. Uncommitted edits are excluded. It builds the test runner in a private NVMe directory. After both cards pass and the probe responses match, it writes the x86-64 executable generated using the RTX 3080 to `%GPUIR_STRATA_OUT%\strata-gguf-preflight.exe`. The final `GPUIR_STRATA_EXE=` line gives its path. Wait for a successful exit before using the file. Clear `GPUIR_STRATA_OUT` to restore the normal test command.
 
+### Test the two-function development build
+
+The [development runner](../bench/strata_geometry.rs) selects both `scalar_bytes` and `ggml_type_geometry`. The latter returns an optional tuple containing a static string and two integers. The [literal tests](../tests/native/literals.rs) cover empty strings, embedded NULs and multibyte UTF-8. The aggregate path accepts string literals up to 512 bytes. The GPU emits the bytes behind a jump and uses a RIP-relative address, so the string remains valid after the function returns. Single-definition constant tuples containing strings can be copied as a whole, without allocating a virtual register for each field.
+
+Use a separate development checkout with the matching compiler DLL and CUDA executable built from the same revision. Keep the stable compiler directory untouched. In a Command Prompt with the pinned Rust toolchain active, set `STRATA_REPO` and `GPUIR_NVME_DIR` as above and run the following from the development checkout.
+
+```bat
+set "GPUIR_DEV_BACKEND=%CD%\target\rustc_codegen_gpuir.dll"
+set "GPUIR_DEV_NATIVE=%CD%\target\gpuir-native.exe"
+set "TEMP=%GPUIR_NVME_DIR%"
+set "TMP=%TEMP%"
+rustc --edition=2021 -Dwarnings bench\strata_geometry.rs -o target\geometry.exe
+target\geometry.exe
+```
+
+The runner creates a fresh evidence directory for each run. Each card must report both selected functions and `GPUIR CUDA layout=2` for the library and the comparison harness. It checks both functions against LLVM on 65,537 inputs each, runs the eleven upstream tests and compares protocol 1 responses. The executables stay under `sm_86` and `sm_120` in that directory. This test does not export a binary to the stable build.
+
 ## Explore the IR
 
 The standalone tool needs only Rust and Cargo. Run these examples in PowerShell to inspect an expression and emit a CUDA device function with overflow checks.

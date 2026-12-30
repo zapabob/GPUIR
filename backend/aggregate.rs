@@ -13,8 +13,94 @@ use rustc_target::callconv::PassMode;
 
 type Value = (u32, u64);
 const ZERO: Value = (255, 0);
+#[derive(Clone)]
+enum Literal {
+    Bits(u64),
+    Text(Vec<u8>),
+}
+impl Literal {
+    fn read<'t>(tcx: TyCtxt<'t>, op: &Operand<'t>) -> Option<Self> {
+        let Operand::Constant(c) = op else {
+            return None;
+        };
+        if matches!(c.const_.ty().kind(),ty::Ref(_,t,_) if t.is_str()) {
+            let Const::Val(val, _) = c.const_ else {
+                return None;
+            };
+            let bytes = val.try_get_slice_bytes_for_diagnostics(tcx)?;
+            if bytes.len() > 512 {
+                return None;
+            }
+            std::str::from_utf8(bytes).ok()?;
+            return Some(Self::Text(bytes.to_vec()));
+        }
+        Some(Self::Bits(value(&[], op)?.1))
+    }
+    fn write(&self, dst: &Node, out: &mut Stream) -> Option<()> {
+        match self {
+            Self::Bits(bits) if dst.width != 0 => out.mov(dst, (255, *bits)),
+            Self::Text(bytes) if dst.text => {
+                let [ptr, len] = dst.fields.as_slice() else {
+                    return None;
+                };
+                out.emit(51, ptr.slot, (255, bytes.len() as u64), ZERO);
+                for part in bytes.chunks(8) {
+                    let mut word = [0; 8];
+                    word[..part.len()].copy_from_slice(part);
+                    out.emit(
+                        29,
+                        0,
+                        (255, u64::from_le_bytes(word)),
+                        (255, part.len() as u64),
+                    );
+                }
+                out.mov(len, (255, bytes.len() as u64));
+            }
+            _ => return None,
+        }
+        Some(())
+    }
+}
+
+// A tuple constructed entirely from constants needs no virtual registers.
+// Only fold temporaries with one whole-place definition and no field writes.
+fn constant_tuples<'t>(tcx: TyCtxt<'t>, body: &Body<'t>) -> Vec<Option<Vec<Literal>>> {
+    let mut tuples: Vec<Option<Vec<Literal>>> = vec![None; body.local_decls.len()];
+    let mut written = vec![false; tuples.len()];
+    for bb in body.basic_blocks.iter() {
+        for stmt in &bb.statements {
+            let StatementKind::Assign(a) = &stmt.kind else {
+                continue;
+            };
+            let i = a.0.local.index();
+            if i <= body.arg_count {
+                continue;
+            }
+            let repeated = std::mem::replace(&mut written[i], true);
+            if repeated || !a.0.projection.is_empty() {
+                tuples[i] = None;
+                continue;
+            }
+            if let Rvalue::Aggregate(k, fields) = &a.1 {
+                if matches!(**k, AggregateKind::Tuple) {
+                    tuples[i] = fields.iter().map(|op| Literal::read(tcx, op)).collect();
+                    // Leave ordinary numeric tuples on the existing projection path.
+                    if tuples[i]
+                        .as_ref()
+                        .is_some_and(|v| !v.iter().any(|f| matches!(f, Literal::Text(_))))
+                    {
+                        tuples[i] = None;
+                    }
+                }
+            }
+        }
+    }
+    tuples
+}
 #[derive(Clone, Default)]
 struct Node {
+    text: bool,
+    constants: Option<Vec<Literal>>,
     tag: Option<Box<Node>>,
     // An enum such as Result<!, E> carries no physical discriminant.
     single: Option<usize>,
@@ -55,6 +141,23 @@ impl Node {
             return Some(n);
         }
         match l.ty.kind() {
+            ty::Ref(_, t, _) if t.is_str() && l.size.bytes() == 16 && l.fields.count() == 2 => {
+                *budget = budget.checked_sub(2)?;
+                n.text = true;
+                for i in 0..2 {
+                    let pos = offset + l.fields.offset(i).bytes();
+                    if pos > 0x7fffff {
+                        return None;
+                    }
+                    n.fields.push(Self {
+                        offset: pos as u32,
+                        width: 32,
+                        mode: 256,
+                        ..Self::default()
+                    });
+                }
+                return Some(n);
+            }
             ty::Adt(def, _) if def.is_enum() && def.destructor(cx.calc.cx).is_none() => {
                 use rustc_abi::{Primitive, TagEncoding, Variants};
                 if let Variants::Single { index } = &l.variants {
@@ -81,10 +184,14 @@ impl Node {
                 else {
                     return None;
                 };
-                if !matches!(
-                    tag.primitive(),
-                    Primitive::Int(_, rustc_abi::Signedness::Unsigned)
-                ) || variants.len() > *budget
+                let null_niche = matches!(tag.primitive(), Primitive::Pointer(_))
+                    && matches!(tag_encoding, TagEncoding::Niche { niche_start: 0, .. });
+                if !(null_niche
+                    || matches!(
+                        tag.primitive(),
+                        Primitive::Int(_, rustc_abi::Signedness::Unsigned)
+                    ))
+                    || variants.len() > *budget
                 {
                     return None;
                 }
@@ -247,9 +354,18 @@ impl Node {
         Some(if a.offset < b.offset { (a, b) } else { (b, a) })
     }
     fn scalar(&self) -> Option<u32> {
-        self.fields.is_empty().then_some(self.slot)
+        (self.fields.is_empty() && self.constants.is_none()).then_some(self.slot)
     }
     fn transfer(&self, src: &Node, out: &mut Stream) -> Option<()> {
+        if let Some(values) = &src.constants {
+            if self.fields.len() != values.len() {
+                return None;
+            }
+            for (field, v) in self.fields.iter().zip(values) {
+                v.write(field, out)?;
+            }
+            return Some(());
+        }
         if self.single != src.single
             || self.tag.is_some() != src.tag.is_some()
             || self.fields.len() != src.fields.len()
@@ -300,19 +416,25 @@ impl Node {
         }
         Some(())
     }
-    fn assign(&self, op: &Operand<'_>, vars: &[Node], out: &mut Stream) -> Option<()> {
+    fn assign<'t>(
+        &self,
+        tcx: TyCtxt<'t>,
+        op: &Operand<'t>,
+        vars: &[Node],
+        out: &mut Stream,
+    ) -> Option<()> {
         match op {
             Operand::Copy(p) | Operand::Move(p) => self.transfer(place(vars, *p)?, out),
-            Operand::Constant(_) if self.fields.is_empty() => {
-                out.mov(self, value(vars, op)?);
-                Some(())
-            }
+            Operand::Constant(_) => Literal::read(tcx, op)?.write(self, out),
             _ => None,
         }
     }
 }
 fn place<'a>(vars: &'a [Node], p: Place<'_>) -> Option<&'a Node> {
     let mut n = vars.get(p.local.index())?;
+    if n.constants.is_some() && !p.projection.is_empty() {
+        return None;
+    }
     for proj in p.projection {
         let index = match proj {
             ProjectionElem::Downcast(_, v)
@@ -393,7 +515,15 @@ pub fn lower<'t>(tcx: TyCtxt<'t>, b: &Body<'t>, modes: &[&PassMode]) -> Option<V
     };
     let mut argc = 0;
     let mut budget = 256;
+    let mut constants = constant_tuples(tcx, b);
     for (i, decl) in b.local_decls.iter().enumerate() {
+        if let Some(values) = constants[i].take() {
+            vars.push(Node {
+                constants: Some(values),
+                ..Node::default()
+            });
+            continue;
+        }
         let layout = tcx.layout_of(env.as_query_input(decl.ty)).ok()?;
         let mut n = Node::layout(&cx, layout, 0, &mut budget)?;
         match modes.get(i).copied() {
@@ -515,6 +645,9 @@ pub fn lower<'t>(tcx: TyCtxt<'t>, b: &Body<'t>, modes: &[&PassMode]) -> Option<V
                 _ => return None,
             };
             let dst = place(&vars, a.0)?;
+            if dst.constants.is_some() {
+                continue;
+            }
             match &a.1 {
                 Rvalue::Discriminant(p) => {
                     let source = place(&vars, *p)?;
@@ -535,7 +668,7 @@ pub fn lower<'t>(tcx: TyCtxt<'t>, b: &Body<'t>, modes: &[&PassMode]) -> Option<V
                         out.mov(dst, (tag.slot, 0));
                     }
                 }
-                Rvalue::Use(op, _) => dst.assign(op, &vars, &mut out)?,
+                Rvalue::Use(op, _) => dst.assign(tcx, op, &vars, &mut out)?,
                 Rvalue::Aggregate(k, fields)
                     if matches!(
                         **k,
@@ -556,7 +689,7 @@ pub fn lower<'t>(tcx: TyCtxt<'t>, b: &Body<'t>, modes: &[&PassMode]) -> Option<V
                         return None;
                     }
                     for (to, op) in dst.fields.iter().zip(fields.iter()) {
-                        to.assign(op, &vars, &mut out)?;
+                        to.assign(tcx, op, &vars, &mut out)?;
                     }
                 }
                 Rvalue::BinaryOp(op, args) => {

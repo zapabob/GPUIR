@@ -39,6 +39,28 @@ fn send(uuid: &str, words: impl Iterator<Item = u32>, expected: i32) -> Vec<u8> 
 }
 
 pub fn check(uuid: &str) {
+    // Inline data must end exactly where the address-producing instruction
+    // resumes. Truncated records must fail before any code is published.
+    let mut text = op(51, 0);
+    text[4] = 512;
+    let mut chunk = op(29, 0);
+    chunk[4] = u32::from_le_bytes(*b"abcd");
+    chunk[5] = u32::from_le_bytes(*b"efgh");
+    chunk[6] = 8;
+    let mut literal = vec![op(0, 0), text];
+    literal.extend([chunk; 64]);
+    let output = run(uuid, 1, 66, &literal, 0);
+    assert_eq!(
+        &output[4..16],
+        &[0x48, 0x8d, 5, 5, 0, 0, 0, 0xe9, 0, 2, 0, 0]
+    );
+    assert_eq!(&output[16..528], b"abcdefgh".repeat(64));
+    run(uuid, 1, 65, &literal[..65], 1);
+    literal[65][6] = 7;
+    run(uuid, 1, 66, &literal, 1);
+    literal[65] = chunk;
+    literal[1][4] = 513;
+    run(uuid, 1, 66, &literal, 1);
     // All branch displacements must be relative to the end of the jump.
     // Alternate forward and backward references across the old mask boundary.
     for (labels, length) in [(32, 96), (33, 97), (127, 511), (128, 512)] {
