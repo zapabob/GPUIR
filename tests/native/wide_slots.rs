@@ -24,6 +24,21 @@ fn run(uuid: &str, words: Vec<u32>, expected: i32) {
 }
 
 fn check_frame(uuid: &str, words: Vec<u32>, expected: i32, large: bool) {
+    let output = invoke(uuid, words, expected);
+    if expected == 0 {
+        let n = u32::from_le_bytes(output[..4].try_into().unwrap()) as usize;
+        assert_eq!(output.len(), n + 8);
+        if large {
+            assert_eq!(&output[4..11], &[0x48, 0x81, 0xec, 8, 4, 0, 0]);
+            assert_eq!(&output[n - 4..n + 4], &[0x48, 0x81, 0xc4, 8, 4, 0, 0, 0xc3]);
+            return;
+        }
+        assert_eq!(&output[4..8], &[0x48, 0x83, 0xec, 120]);
+        assert_eq!(&output[n - 1..n + 4], &[0x48, 0x83, 0xc4, 120, 0xc3]);
+    }
+}
+
+fn invoke(uuid: &str, words: Vec<u32>, expected: i32) -> Vec<u8> {
     let mut child = Command::new(std::env::var_os("GPUIR_NATIVE").unwrap())
         .env("CUDA_VISIBLE_DEVICES", uuid)
         .stdin(Stdio::piped())
@@ -34,21 +49,59 @@ fn check_frame(uuid: &str, words: Vec<u32>, expected: i32, large: bool) {
     child.stdin.take().unwrap().write_all(&data).unwrap();
     let out = child.wait_with_output().unwrap();
     assert_eq!(out.status.code(), Some(expected));
-    if expected == 0 {
-        let n = u32::from_le_bytes(out.stdout[..4].try_into().unwrap()) as usize;
-        assert_eq!(out.stdout.len(), n + 8);
-        if large {
-            assert_eq!(&out.stdout[4..11], &[0x48, 0x81, 0xec, 8, 4, 0, 0]);
-            assert_eq!(
-                &out.stdout[n - 4..n + 4],
-                &[0x48, 0x81, 0xc4, 8, 4, 0, 0, 0xc3]
-            );
-            return;
-        }
-        assert_eq!(&out.stdout[4..8], &[0x48, 0x83, 0xec, 120]);
-        assert_eq!(&out.stdout[n - 1..n + 4], &[0x48, 0x83, 0xc4, 120, 0xc3]);
-    } else {
+    if expected != 0 {
         assert!(out.stdout.is_empty());
+    }
+    out.stdout
+}
+
+fn long_stream(uuid: &str) {
+    // Reverse the chain so liveness advances just one edge per reverse scan.
+    let mut words = vec![0xc0000001, 8, 512, 2, 1, 0];
+    let mut targets = Vec::new();
+    for i in 0..510 {
+        let target = match i {
+            0 => 509,
+            1 => 510,
+            _ => i - 1,
+        };
+        words.extend([26, 0, 255, 255, target, 0, 0, 0, 0, 0, 0, 0]);
+        targets.push(target);
+    }
+    words.extend([1, 0, 1, 2, 0, 0, 0, 0, 0, 0, 0, 0]);
+    words.extend([28, 0, 0, 255, 0, 0, 0, 0, 0, 0, 0, 0]);
+    let output = invoke(uuid, words.clone(), 0);
+    // An undefined read must propagate all the way back to the entry.
+    words[6 + 510 * 12 + 2] = 3;
+    invoke(uuid, words, 3);
+    let code = &output[4..output.len() - 4];
+    let start = code
+        .windows(5)
+        .position(|w| w[0] == 0xe9 && w[1..] == (508i32 * 5).to_le_bytes())
+        .unwrap();
+    for (i, t) in targets.into_iter().enumerate() {
+        let pos = start + 5 * i;
+        assert_eq!(code[pos], 0xe9);
+        let delta = i32::from_le_bytes(code[pos + 1..pos + 5].try_into().unwrap());
+        assert_eq!(pos as i32 + 5 + delta, start as i32 + 5 * t as i32);
+    }
+    invoke(uuid, vec![0xc0000001, 8, 513, 2, 1, 0], 1);
+    for count in [48, 49] {
+        let mut words = vec![0xc0000001, 8, count + 1, 2, 0, 0];
+        for _ in 0..count {
+            words.extend([15, 1, 1, 255, 0, 0, 0, 0, 26, 0, 0, 0]);
+        }
+        words.extend([1, 0, 1, 2, 0, 0, 0, 0, 0, 0, 0, 0]);
+        let result = invoke(uuid, words, if count == 48 { 0 } else { 1 });
+        if count == 48 {
+            let n = u32::from_le_bytes(result[..4].try_into().unwrap()) as usize;
+            assert_eq!(result.len(), 8 + n + 4 * 48);
+            assert_eq!(result[4 + n..8 + n], 48u32.to_le_bytes());
+            for site in result[8 + n..].chunks_exact(4) {
+                let pos = u32::from_le_bytes(site.try_into().unwrap()) as usize;
+                assert_eq!(result[4 + pos - 1], 0xe8);
+            }
+        }
     }
 }
 
@@ -85,7 +138,8 @@ fn main() {
         generate(uuid, &[[15, 0, 1, 255]], 1);
         generate(uuid, &[[16, 0, 1, 2]], 1);
         generate(uuid, &[[1, 0, 1, 2]; 48], 0);
-        generate(uuid, &[[1, 0, 1, 2]; 49], 1);
+        generate(uuid, &[[1, 0, 1, 2]; 49], 0);
+        long_stream(uuid);
         // Signed division expands far enough to overflow the 4 KiB code buffer
         // even though the request is within the instruction count limit.
         generate(uuid, &[[12, 0, 1, 2]; 48], 3);

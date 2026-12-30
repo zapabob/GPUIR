@@ -399,6 +399,14 @@ pub fn compile(
         return Err(invalid());
     }
     let mut cursor = 0usize;
+    if let Some(longest) = batch
+        .iter()
+        .filter(|(_, p)| p[0] == 8)
+        .map(|(_, p)| p[1])
+        .max()
+    {
+        eprintln!("GPUIR CUDA wide_max_ops={longest}");
+    }
     let mut frames = Vec::new();
     let mut sites = crate::panic_sites::Sites::default();
     for (index, (name, program)) in batch.iter().enumerate() {

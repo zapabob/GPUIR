@@ -38,7 +38,7 @@ impl Sites {
         let mut scope = Cleanup::default();
         let mut begin = Vec::new();
         let mut count = read_word(data)?;
-        if count > 48 {
+        if count as usize > crate::scalar::MAX_SITES {
             return Err(Error::other("too many CUDA panic sites"));
         }
         if program[0] == 8 || (program[0] == 7 && (10..=13).contains(&program[1])) {

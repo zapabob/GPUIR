@@ -10,22 +10,23 @@
 struct Plan { uint32_t kind, a, b, c, op; };
 // Keep in step with backend/scalar.rs. The wire format is unchanged.
 constexpr unsigned scalar_labels=128;
-constexpr unsigned scalar_instructions=512;
+constexpr unsigned instruction_limit=512;
+constexpr unsigned site_limit=48;
 // Keep the shadow, register save and guard areas at their existing offsets.
 constexpr unsigned spill_frame=120+8*(64-12);
 constexpr unsigned wide_frame=120+16*(64-7);
 static_assert(spill_frame%16==8 && wide_frame%16==8);
 #include "allocate.cuh"
-static_assert(scalar_instructions*sizeof(Live)==4096);
+static_assert(instruction_limit*sizeof(Live)==4096);
 struct Code {
     uint32_t size;
     // A thread finishes liveness analysis before it writes the first byte.
     union {
         uint8_t data[4096];
-        Live live[scalar_instructions];
+        Live live[instruction_limit];
     };
     unsigned site_count;
-    unsigned sites[48];
+    unsigned sites[site_limit];
     __device__ void byte(unsigned v) {
         if (size < sizeof(data)) data[size] = static_cast<uint8_t>(v);
         ++size;
@@ -200,7 +201,7 @@ int main() {
     for (auto& p:input) {
         if (fread(&p,sizeof(Plan),1,stdin)!=1 || p.kind<1 || p.kind>8) return 1;
         if (p.kind==8) {
-            if (!extended || !p.a || p.a>48 || !p.b || p.b>63) return 1;
+            if (!extended || !p.a || p.a>instruction_limit || !p.b || p.b>63) return 1;
             const unsigned extra=p.c==2?p.b:0;
             if (!extra && (p.b>2 || (p.c && ((p.c&255)!=1 || ((p.c>>8)&255)>8 ||
                 (p.c>>16)>(p.b==2?8u:0u))))) return 1;
@@ -214,6 +215,7 @@ int main() {
                 for (unsigned j=0;j<extra;j++) if (types[j]>8) return 1;
             }
             Live defined=p.b==1 ? 2 : 6;
+            unsigned checks=0;
             for (unsigned j=0;j<p.a;++j,s+=12) {
                 if (!s[0] || s[0]==16 || s[0]>28 || (s[1]&255)>=64 || (s[1]>>8)>8) return 1;
                 if ((s[0]>=26 || s[0]==15) && s[1]>=64) return 1;
@@ -223,6 +225,7 @@ int main() {
                 if (s[0]==27 && (s[4]>=p.a || s[5]>=p.a || s[2]>=64)) return 1;
                 if (s[0]==28 && s[2]!=0) return 1;
                 if (s[0]>=26 && s[3]!=255) return 1;
+                if (s[0]==15 && ++checks>site_limit) return 1;
                 if (s[0]==15 && (s[1]!=s[2] || s[3]!=255 || j+1==p.a ||
                     (s[8]!=26 && s[8]!=27 && s[8]!=43 && s[8]!=44))) return 1;
                 for (unsigned k=2;k<4;k++)
@@ -239,7 +242,7 @@ int main() {
             continue;
         }
         if (p.kind!=6) continue;
-        if (!extended || !p.a || p.a>scalar_instructions || (p.b&255)>4 ||
+        if (!extended || !p.a || p.a>instruction_limit || (p.b&255)>4 ||
             (p.b>>16)>3 || !p.c || p.c>scalar_labels || p.c>p.a) return 1;
         p.op=static_cast<unsigned>(words.size());
         words.resize(p.op+p.a*8);
@@ -254,7 +257,7 @@ int main() {
             if ((op==40 || op==42 || op==43 || op==48) && (s[6]>4 || s[7]>=n)) return 1;
             if (op>=41 && op<=44 && s[6]>=3) return 1;
             if ((op==38 || op>=40) && s[0]!=op) return 1;
-            if (((op>=25 && op<=28) || op==40 || op==48 || (op>=42 && op<=45)) && ++sites>48) return 1;
+            if (((op>=25 && op<=28) || op==40 || op==48 || (op>=42 && op<=45)) && ++sites>site_limit) return 1;
             if ((op==47 && s[6]>0x7fffff) || (op==48 && (s[4]>0x7fffff || s[5]>0x7fffff))) return 1;
             if (op==37 && (s[4]<5 || s[4]>8)) return 1;
             if (op>=25 && op<=28 && (!i || s[-8]!=31)) return 1;
@@ -303,7 +306,7 @@ int main() {
             good=layout(results,offsets,names,image,total) &&
                 ok(cudaMemcpy2D(output.data(),sizeof(Code),results,sizeof(Code),4,n,cudaMemcpyDeviceToHost)) &&
                 ok(cudaMemcpy2D(&output[0].site_count,sizeof(Code),&results[0].site_count,sizeof(Code),
-                                49*sizeof(unsigned),n,cudaMemcpyDeviceToHost));
+                                (1+site_limit)*sizeof(unsigned),n,cudaMemcpyDeviceToHost));
         } else if (good) {
             good=ok(cudaMemcpy(output.data(),results,n*sizeof(Code),cudaMemcpyDeviceToHost));
         }
@@ -314,7 +317,7 @@ int main() {
     if (!good) return 2;
     // Reject the entire batch before publishing a header or any earlier function.
     for (const auto& c:output) {
-        if (c.site_count>48 || !c.size || c.size>sizeof(c.data)) return 3;
+        if (c.site_count>site_limit || !c.size || c.size>sizeof(c.data)) return 3;
     }
     if (object) {
         unsigned bytes=8+unsigned(image.size());

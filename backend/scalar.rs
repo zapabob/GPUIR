@@ -7,6 +7,7 @@ use rustc_middle::{
 // Mirrored by the CUDA plan reader and exercised by the wire boundary tests.
 pub(crate) const MAX_LABELS: usize = 128;
 pub(crate) const MAX_OPS: usize = 512;
+pub(crate) const MAX_SITES: usize = 48;
 
 pub fn required() -> bool {
     std::env::var("GPUIR_GPU_ONLY").as_deref() == Ok("1")
@@ -319,6 +320,7 @@ fn wide_sequence(body: &Body<'_>) -> Option<Vec<u32>> {
             .fold(1, |word, a| word | (types[a.index()] << (8 * a.index())))
     };
     let mut plan = vec![8, 0, body.arg_count as u32, abi, 0];
+    let mut checks = 0;
     let mut starts = Vec::new();
     let mut edges = Vec::new();
     for bb in body.basic_blocks.iter() {
@@ -393,7 +395,7 @@ fn wide_sequence(body: &Body<'_>) -> Option<Vec<u32>> {
                 }
                 _ => return None,
             };
-            if plan[1] >= 48 {
+            if plan[1] as usize >= MAX_OPS {
                 return None;
             }
             plan.extend([op, dst, left, right]);
@@ -421,7 +423,7 @@ fn wide_sequence(body: &Body<'_>) -> Option<Vec<u32>> {
                 let first = plan[1];
                 for (value, target) in targets.iter() {
                     let value = extend_literal(value, types[source as usize]);
-                    if plan[1] >= 48 {
+                    if plan[1] as usize >= MAX_OPS {
                         return None;
                     }
                     edges.push((plan.len() + 4, target));
@@ -450,7 +452,8 @@ fn wide_sequence(body: &Body<'_>) -> Option<Vec<u32>> {
                     _ => return None,
                 };
                 let flag = operand(cond)?.0;
-                if flag >= 64 || plan[1] >= 48 {
+                checks += 1;
+                if flag >= 64 || checks > MAX_SITES || plan[1] as usize + 2 > MAX_OPS {
                     return None;
                 }
                 let pos = bb.terminator.source_info.span.source_callsite().lo().0;
@@ -461,7 +464,7 @@ fn wide_sequence(body: &Body<'_>) -> Option<Vec<u32>> {
             }
             _ => return None,
         }
-        if plan[1] > 48 {
+        if plan[1] as usize > MAX_OPS {
             return None;
         }
     }

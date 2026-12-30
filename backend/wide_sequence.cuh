@@ -43,16 +43,19 @@ __device__ void wide_load(bool rhs,unsigned local,const unsigned* bits,const uns
 }
 
 // Resolve loop-carried uses before assigning one stable location per local.
-__device__ bool wide_slots(Plan p,const unsigned* stream,unsigned* slots,Live* after) {
+__device__ bool wide_slots(Plan p,const unsigned* stream,unsigned* slots,bool* store) {
     frame=120;
-    Live in[49]={},conflict[64]={};
-    in[p.a]=p.c?0:1;
+    // Reuse the output buffer until emission. Only one bit per definition
+    // needs to survive the fixed point to suppress dead stores.
+    Live* in=live;
+    for (unsigned i=0;i<p.a;i++) in[i]=0;
+    Live conflict[64]={};
     bool changed=true;
     for (unsigned pass=0;pass<=p.a && changed;pass++) {
         changed=false;
         for (unsigned i=p.a;i--;) {
             const unsigned* s=stream+12*i;
-            Live out=in[i+1];
+            Live out=i+1<p.a?in[i+1]:(p.c?0:1);
             if (s[0]==26) out=in[s[4]];
             if (s[0]==27) out=in[s[4]]|in[s[5]];
             if (s[0]==28) out=0;
@@ -60,7 +63,7 @@ __device__ bool wide_slots(Plan p,const unsigned* stream,unsigned* slots,Live* a
             Live def=s[0]<26 && s[0]!=15 ? local_bit(dst) : 0;
             Live next=(out&~def)|local_bit(s[2])|local_bit(s[3]);
             if (next!=in[i]) {in[i]=next;changed=true;}
-            after[i]=out;
+            store[i]=(out&def)!=0;
             if (out&def) conflict[dst]|=out&~def;
         }
     }
@@ -141,9 +144,11 @@ __device__ void wide_return() {
 }
 
 __device__ bool wide_sequence(Plan p,const unsigned* stream) {
-    Live after[48];
-    unsigned slots[64],offset[48],fix[48];
-    if (!wide_slots(p,stream,slots,after)) return false;
+    bool store[instruction_limit];
+    unsigned slots[64];
+    // Only patch offsets after checking that all code fits in 4096 bytes.
+    uint16_t offset[instruction_limit],fix[instruction_limit];
+    if (!wide_slots(p,stream,slots,store)) return false;
     if (frame==120) emit(0x48,0x83,0xec,120);
     else {emit(0x48,0x81,0xec);imm(frame);}
     if (p.c==2) {
@@ -212,7 +217,7 @@ __device__ bool wide_sequence(Plan p,const unsigned* stream) {
         } else if (s[0]>=10) wide_div(s[0]>=12,s[0]&1,true);
         else wide(s[0]);
         wide_normalise(type);
-        if (i+1==p.a || !(after[i]&local_bit(dst))) continue;
+        if (i+1==p.a || !store[i]) continue;
         wide_store(slots[dst]);
     }
     if (!p.c) wide_return();
