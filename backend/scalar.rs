@@ -1041,6 +1041,7 @@ fn translate<'tcx>(
                 }
                 StatementKind::StorageLive(_)
                 | StatementKind::StorageDead(_)
+                | StatementKind::StorageAlloc(_)
                 | StatementKind::Nop => continue,
                 _ => return None,
             };

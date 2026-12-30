@@ -55,3 +55,32 @@ fn relocation_limit() {
         }
     }
 }
+
+#[test]
+fn spill_records() {
+    let large = 1u32 << 31;
+    for device in ["0", "1"] {
+        for count in [0, 1] {
+            let mut request = vec![16, 1, 0, 0, 1, count, count, 0, 16, large | count, 0, 0];
+            if count == 1 {
+                request.extend([7, 9, 10]);
+            }
+            let result = tables(device, &request);
+            assert!(result.status.success());
+            let data = &result.stdout;
+            assert_eq!(data[152..156], 8u32.to_le_bytes());
+            let xdata = &data[144 + 42..];
+            assert_eq!(xdata[..8], [1, 4, 1, 0, 4, 0xe2, 0, 0]);
+            assert_eq!(
+                xdata[8..16],
+                [if count == 1 { 17 } else { 1 }, 7, 2, 0, 7, 1, 67, 0]
+            );
+            if count == 1 {
+                assert_eq!(xdata[20..24], 1u32.to_le_bytes());
+            }
+        }
+        let bad = tables(device, &[16, 1, 0, 0, 1, 0, 0, 0, 16, large | 49, 0, 0]);
+        assert_eq!(bad.status.code(), Some(5));
+        assert!(bad.stdout.is_empty());
+    }
+}

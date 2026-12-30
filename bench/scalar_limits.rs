@@ -70,6 +70,34 @@ pub fn check(uuid: &str) {
         assert_eq!(output[4..output.len() - 4], code);
         assert_eq!(output[output.len() - 4..], [0; 4]);
     }
+    // All 59 temporaries interfere. The final qword ends at the caller's RSP.
+    let mut pressure = vec![op(0, 0), op(257, 0)];
+    for i in 5..64 {
+        let mut set = op(257, i);
+        set[4] = i;
+        pressure.push(set);
+    }
+    for i in 5..64 {
+        let mut add = op(258, 0);
+        add[2] = 0;
+        add[3] = i;
+        pressure.push(add);
+    }
+    let mut ret = op(22, 0);
+    ret[2] = 0;
+    pressure.push(ret);
+    let result = run(uuid, 1, pressure.len() as u32, &pressure, 0);
+    let code = &result[4..result.len() - 4];
+    assert_eq!(result[..4], (code.len() as u32).to_le_bytes());
+    assert!(code.starts_with(&[0x48, 0x81, 0xec, 0x18, 2, 0, 0]));
+    assert!(code.ends_with(&[0x48, 0x81, 0xc4, 0x18, 2, 0, 0, 0xc3, 0xc3]));
+    for offset in (120u32..536).step_by(8) {
+        for prefix in [[0x48, 0x89, 0x84, 0x24], [0x48, 0x8b, 0x8c, 0x24]] {
+            assert!(code
+                .windows(8)
+                .any(|b| b[..4] == prefix && b[4..] == offset.to_le_bytes()));
+        }
+    }
     run(uuid, 129, 129, &[], 1);
     run(uuid, 1, 513, &[], 1);
     let mut invalid: Vec<_> = (0..128).map(|i| op(0, i)).collect();

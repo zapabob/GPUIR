@@ -6,6 +6,8 @@ use std::io::{Read, Write};
 use std::path::Path;
 use std::process::{Command, Stdio};
 
+// SUB RSP,536 reserves 52 additional qwords above the fixed save area.
+pub(crate) const SPILL_PROLOGUE: [u8; 7] = [0x48, 0x81, 0xec, 0x18, 2, 0, 0];
 pub type Plan = [u32; 5];
 pub type Batch = Vec<(String, Vec<u32>)>;
 type Plans = BTreeMap<String, Plan>;
@@ -441,12 +443,13 @@ pub fn compile(
                     .0
                     .iter()
                     .any(|op| matches!(op[0], 38 | 40..=45));
-        if framed && !code.starts_with(&[0x48, 0x83, 0xec, 120]) {
+        let spilled = program[0] == 6 && code.starts_with(&SPILL_PROLOGUE);
+        if framed && !spilled && !code.starts_with(&[0x48, 0x83, 0xec, 120]) {
             return Err(Error::other("missing Win64 prologue"));
         }
         let scope = sites.read(&mut data, program, base, code)?;
-        if framed {
-            frames.push((index as u32, len as u32, scope));
+        if framed || spilled {
+            frames.push((index as u32, len as u32, scope, spilled));
         }
     }
     if cursor != text.len() || !string_cursor.is_empty() || !data.is_empty() {
@@ -458,12 +461,16 @@ pub fn compile(
     let mut handlers = 0u32;
     let mut ranges = Vec::new();
     let mut descriptors = Vec::new();
-    for &(symbol, len, ref scope) in &frames {
+    let spills = frames.iter().filter(|f| f.3).count();
+    if spills > 0 {
+        eprintln!("GPUIR CUDA spills={spills}");
+    }
+    for &(symbol, len, ref scope, spilled) in &frames {
         let end = if scope.thunk == 0 { len } else { scope.thunk };
         descriptors.push([
             symbol,
             end,
-            scope.ranges.len() as u32,
+            scope.ranges.len() as u32 | (u32::from(spilled) << 31),
             handlers,
             ranges.len() as u32,
         ]);
@@ -518,7 +525,11 @@ pub fn compile(
         (
             144,
             3,
-            42 * frames.len() + 8 + 16 * (handlers as usize + ranges.len()) + 10 * xrefs,
+            42 * frames.len()
+                + 8
+                + 8 * usize::from(spills != 0)
+                + 16 * (handlers as usize + ranges.len())
+                + 10 * xrefs,
         )
     };
     if tables.len() != header + 10 * (sites.calls.len() + 3 * sites.panics.len()) + extra

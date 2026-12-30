@@ -11,6 +11,9 @@ struct Plan { uint32_t kind, a, b, c, op; };
 // Keep in step with backend/scalar.rs. The wire format is unchanged.
 constexpr unsigned scalar_labels=128;
 constexpr unsigned scalar_instructions=512;
+// Keep the shadow, register save and guard areas at their existing offsets.
+constexpr unsigned spill_frame=120+8*(64-12);
+static_assert(spill_frame%16==8);
 #include "allocate.cuh"
 static_assert(scalar_instructions*sizeof(Live)==4096);
 struct Code {
@@ -146,8 +149,9 @@ __global__ void generate(const Plan* plans, Code* results, unsigned n,unsigned* 
         // Reuse the instruction indices as byte offsets during the two output passes.
         unsigned labels[scalar_labels];
         code.live[0]=0;
-        if (allocate_slots(plans[i],instructions,labels,code.live))
-            code.scalar(plans[i],instructions,labels);
+        bool spilled=false;
+        if (allocate_slots(plans[i],instructions,labels,code.live,spilled))
+            code.scalar(plans[i],instructions,labels,spilled);
     }
     else if (plans[i].kind==5) {
         Plan p=plans[i];

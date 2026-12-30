@@ -4,10 +4,10 @@ struct Tables {
     unsigned text, info, calls, panics, frames, handlers, ranges;
     __host__ __device__ unsigned header() const { return frames ? 144 : 64; }
     __host__ __device__ unsigned relocs() const { return calls+3*panics; }
-    __host__ __device__ unsigned xbytes() const { return frames ? 8+16*(handlers+ranges) : 0; }
+    __host__ __device__ unsigned xbytes(bool spills) const { return frames ? 8+8*unsigned(spills)+16*(handlers+ranges) : 0; }
     __host__ __device__ unsigned xrefs() const { return handlers+3*ranges; }
-    __host__ __device__ unsigned size() const {
-        return header()+10*relocs()+42*frames+xbytes()+10*xrefs();
+    __host__ __device__ unsigned size(bool spills) const {
+        return header()+10*relocs()+42*frames+xbytes(spills)+10*xrefs();
     }
 };
 __device__ void fix(uint8_t* dst,unsigned offset,unsigned sym,unsigned kind=3) {
@@ -26,28 +26,35 @@ __device__ void section(uint8_t* h,const char* name,unsigned bytes,unsigned pos,
     }
     put_word(h+36,flags);
 }
-__device__ void prologue(uint8_t* p,bool cleanup) {
+__device__ void prologue(uint8_t* p,bool cleanup,bool large=false) {
+    if (large) {
+        // UWOP_ALLOC_LARGE takes two slots, including the scaled frame size.
+        put_word(p,cleanup ? 0x00020711 : 0x00020701);
+        put_word(p+4,0x0107|((spill_frame/8)<<16));
+        return;
+    }
     // SUB RSP,120 occupies four bytes. UWOP_ALLOC_SMALL encodes (120-8)/8.
     put_word(p,cleanup ? 0x00010411 : 0x00010401);
     put_word(p+4,0xe204);
 }
-__global__ void coff(Tables t,const unsigned* requests,uint8_t* out) {
+__global__ void coff(Tables t,bool spills,const unsigned* requests,uint8_t* out) {
     const unsigned i=blockIdx.x*blockDim.x+threadIdx.x;
     auto rel=out+t.header();
     auto pdata=rel+10*t.relocs();
     auto prel=pdata+12*t.frames;
     auto xdata=prel+30*t.frames;
-    auto xrel=xdata+t.xbytes();
+    auto xrel=xdata+t.xbytes(spills);
     if (!i) {
         put_word(out,t.frames ? 0x38664 : 0x18664);
-        put_word(out+8,t.size()+t.text);
+        put_word(out+8,t.size(spills)+t.text);
         put_word(out+12,t.info+unsigned(t.frames!=0)+unsigned(t.handlers!=0));
         section(out+20,".text",t.text,t.header(),t.relocs(),0x60500020);
         if (t.frames) {
             const unsigned pos=t.header()+t.text+10*t.relocs();
             section(out+60,".pdata",12*t.frames,pos,3*t.frames,0x40300040);
-            section(out+100,".xdata",t.xbytes(),pos+42*t.frames,t.xrefs(),0x40300040);
+            section(out+100,".xdata",t.xbytes(spills),pos+42*t.frames,t.xrefs(),0x40300040);
             prologue(xdata,false);
+            if (spills) prologue(xdata+t.xbytes(false),false,true);
         }
     }
     if (i<t.calls) fix(rel+10*i,requests[2*i],requests[2*i+1],4);
@@ -61,15 +68,16 @@ __global__ void coff(Tables t,const unsigned* requests,uint8_t* out) {
     if (i>=t.frames) return;
     const auto frames=requests+2*t.calls+4*t.panics;
     const auto f=frames+5*i;
-    const unsigned sym=f[0], count=f[2], h=f[3], first=f[4];
-    const unsigned unwind=count ? 8+16*(h+first) : 0;
+    const unsigned sym=f[0], count=f[2]&0x7fffffffu, h=f[3], first=f[4];
+    const bool large=f[2]>>31;
+    const unsigned unwind=count ? 8+16*(h+first) : (large?t.xbytes(false):0);
     put_word(pdata+12*i+4,f[1]);
     put_word(pdata+12*i+8,unwind);
     fix(prel+30*i,12*i,sym);
     fix(prel+30*i+10,12*i+4,sym);
     fix(prel+30*i+20,12*i+8,t.info);
     if (!count) return;
-    prologue(xdata+unwind,true);
+    prologue(xdata+unwind,true,large);
     put_word(xdata+unwind+12,count);
     auto r=xrel+10*(h+3*first);
     fix(r,unwind+8,t.info+1);
@@ -92,6 +100,7 @@ static bool finish_coff(unsigned n) {
     const unsigned count=2*t.calls+4*t.panics+5*t.frames+3*t.ranges;
     std::vector<unsigned> req(count);
     if (count && fread(req.data(),4,count,stdin)!=count) return false;
+    bool spills=false;
     unsigned handlers=0,ranges=0;
     for (unsigned i=0;i<t.calls;i++)
         if (req[2*i]>=t.text || req[2*i+1]>=n) return false;
@@ -101,20 +110,22 @@ static bool finish_coff(unsigned n) {
     }
     for (unsigned i=0;i<t.frames;i++) {
         auto f=req.data()+2*t.calls+4*t.panics+5*i;
-        if (f[0]>=n || !f[1] || f[1]>4096 || f[2]>48 || f[3]!=handlers || f[4]!=ranges) return false;
-        handlers+=f[2]!=0;
-        ranges+=f[2];
+        const unsigned scopes=f[2]&0x7fffffffu;
+        spills|=bool(f[2]>>31);
+        if (f[0]>=n || !f[1] || f[1]>4096 || scopes>48 || f[3]!=handlers || f[4]!=ranges) return false;
+        handlers+=scopes!=0;
+        ranges+=scopes;
     }
     if (handlers!=t.handlers || ranges!=t.ranges) return false;
     DeviceBuffer<unsigned> input;
     DeviceBuffer<uint8_t> dst;
     if (count && (!input.alloc(count) ||
         !ok(cudaMemcpy(input.p,req.data(),4*count,cudaMemcpyHostToDevice)))) return false;
-    if (!dst.alloc(t.size()) || !ok(cudaMemset(dst.p,0,t.size()))) return false;
+    if (!dst.alloc(t.size(spills)) || !ok(cudaMemset(dst.p,0,t.size(spills)))) return false;
     unsigned jobs=1+t.calls+t.panics+t.frames;
-    coff<<<(jobs+127)/128,128>>>(t,input.p,dst.p);
-    std::vector<uint8_t> out(t.size());
-    if (!ok(cudaGetLastError()) || !ok(cudaMemcpy(out.data(),dst.p,t.size(),cudaMemcpyDeviceToHost))) return false;
+    coff<<<(jobs+127)/128,128>>>(t,spills,input.p,dst.p);
+    std::vector<uint8_t> out(t.size(spills));
+    if (!ok(cudaGetLastError()) || !ok(cudaMemcpy(out.data(),dst.p,t.size(spills),cudaMemcpyDeviceToHost))) return false;
     fprintf(stderr,"GPUIR CUDA coff=%u frames=%u scopes=%u\n",t.relocs(),t.frames,t.ranges);
     return fwrite(out.data(),1,out.size(),stdout)==out.size();
 }

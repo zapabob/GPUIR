@@ -10,7 +10,7 @@ __device__ bool branch(unsigned op) {
 __device__ bool assigns(unsigned op) {
     return op!=0 && !branch(op) && op!=22 && op!=24 && op!=28 && op!=29 && op!=31 && op!=39 && (op<41 || op==47);
 }
-__device__ bool allocate_slots(Plan plan,unsigned* stream,unsigned* labels,Live* in) {
+__device__ bool allocate_slots(Plan plan,unsigned* stream,unsigned* labels,Live* in,bool& spilled) {
     Live conflict[64]={}, active=0;
     for(unsigned i=0;i<plan.a;i++) {
         in[i]=0;
@@ -40,14 +40,15 @@ __device__ bool allocate_slots(Plan plan,unsigned* stream,unsigned* labels,Live*
     for (unsigned v=0;v<5;v++) physical[v]=v;
     for (unsigned v=5;v<64;v++) {
         if (!(active&local_bit(v))) continue;
-        unsigned taken=0;
+        Live taken=0;
         for (unsigned j=5;j<v;j++) {
             if ((conflict[v]&local_bit(j)) || (conflict[j]&local_bit(v)))
-                taken|=1u<<physical[j];
+                taken|=local_bit(physical[j]);
         }
         unsigned r=5;
-        while(r<12 && (taken&(1u<<r))) ++r;
-        if (r==12) return false;
+        while(r<64 && (taken&local_bit(r))) ++r;
+        if (r==64) return false;
+        spilled|=r>=12;
         physical[v]=r;
     }
     for (unsigned i=0;i<plan.a;i++) {

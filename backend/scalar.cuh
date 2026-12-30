@@ -20,7 +20,10 @@ __device__ void field_base(unsigned slot) {
     else stack(0x48,0x8b,0x54,8+8*arg);
 }
 __device__ void store_slot(unsigned slot, unsigned reg) {
-    if (slot>=16) {
+    if (slot>=12 && slot<64) {
+        emit(reg>=8?0x4c:0x48,0x89,0x84+((reg&7)<<3),0x24);
+        imm(120+8*(slot-12));
+    } else if (slot>=64) {
         field_base(slot);
         unsigned width=slot&0x70;
         if (width==32) byte(0x48);
@@ -37,7 +40,10 @@ __device__ void store_slot(unsigned slot, unsigned reg) {
 __device__ void load_slot(unsigned slot, unsigned reg, const unsigned* literal) {
     if (slot==255) {
         emit(0x48,0xb8+reg);imm(literal[0]);imm(literal[1]);
-    } else if (slot>=16) {
+    } else if (slot>=12 && slot<64) {
+        emit(reg>=8?0x4c:0x48,0x8b,0x84+((reg&7)<<3),0x24);
+        imm(120+8*(slot-12));
+    } else if (slot>=64) {
         field_base(slot);
         unsigned width=slot&0x70;
         if (width==32) byte(0x48);
@@ -69,14 +75,16 @@ __device__ void floating(unsigned op,bool wide) {
         emit(0x66,0x48,0x0f,0x7e,0xe0);
     }
 }
-__device__ void scalar(Plan p,const unsigned* stream,unsigned* offsets) {
+__device__ void scalar(Plan p,const unsigned* stream,unsigned* offsets,bool spilled) {
     frame=0;
     for(unsigned i=0;i<p.a;i++) if (stream[i*8]==38 || (stream[i*8]>=40 && stream[i*8]<=45)) frame=120;
+    if (spilled) frame=spill_frame;
     // Near branches have a fixed width. The first pass determines every target.
     for (unsigned pass=0;pass<2;pass++) {
         size=0;
         site_count=0;
-        if (frame) emit(0x48,0x83,0xec,frame);
+        if (spilled) {emit(0x48,0x81,0xec);imm(frame);}
+        else if (frame) emit(0x48,0x83,0xec,frame);
         for (unsigned j=0;j<(p.b&255);j++) {
             if (p.b&(256u<<j)) {
                 emit(0x66,0x48,0x0f,0x7e,0xc0+(j<<3));
@@ -99,7 +107,7 @@ __device__ void scalar(Plan p,const unsigned* stream,unsigned* offsets) {
             if (op==48) {
                 // The pinned task lives in the first argument's home slot.
                 // Poison it before transferring control to the saved guard's Drop.
-                emit(0x48,0x8b,0x8a);imm(120+16);
+                emit(0x48,0x8b,0x8a);imm(frame+16);
                 emit(0xc6,0x81);imm(s[4]);byte(2);
                 emit(0x48,0x81,0xc1);imm(s[5]);
                 byte(0xe9);sites[site_count++]=size;imm(0);continue;
@@ -199,7 +207,8 @@ __device__ void scalar(Plan p,const unsigned* stream,unsigned* offsets) {
                 if (op==49) {load_slot(s[3],1,s+6);emit(0x48,0x89,0xca);}
                 if (op==46) {load_slot(s[3],1,s+6);emit(0x89,0xca);}
                 if (s[0]&1024) emit(0x66,0x48,0x0f,0x6e,0xc0);
-                if(frame) emit(0x48,0x83,0xc4,frame);
+                if (spilled) {emit(0x48,0x81,0xc4);imm(frame);}
+                else if (frame) emit(0x48,0x83,0xc4,frame);
                 byte(0xc3);continue;
             }
             if (op==30) {emit(0x48,0x63,0xc0);store_slot(d,0);continue;}

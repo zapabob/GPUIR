@@ -141,7 +141,9 @@ impl Sites {
                 return Err(Error::other("missing CUDA panic site"));
             }
             let off = read_word(data)? as usize;
-            let branch = if code.starts_with(&[0x48, 0x83, 0xec, 120]) {
+            let branch = if code.starts_with(&crate::native::SPILL_PROLOGUE)
+                || code.starts_with(&[0x48, 0x83, 0xec, 120])
+            {
                 0xe8
             } else {
                 0xe9
