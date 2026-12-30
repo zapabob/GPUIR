@@ -57,7 +57,7 @@ fn main() -> Result<()> {
         .arg("-o")
         .arg(&driver))?;
     let trace = run(&mut Command::new(driver))?.stdout;
-    if trace.len() != 65539 * (4 + 4 * 5 * 5) * 4 {
+    if trace.len() != 65539 * (4 + 4 * 5 * 5 + 2 + 6 * 6) * 4 {
         return Err("invalid reference trace".into());
     }
     fs::write(&reference, &trace)?;
@@ -162,7 +162,9 @@ fn main() -> Result<()> {
                 .arg(&reference))?
             .stdout,
         )?;
-        if !actual.starts_with(&format!("{model} sm_{arch} matched 65539")) {
+        if !actual.starts_with(&format!("{model} sm_{arch} matched 65539"))
+            || !actual.contains("linked queues passed")
+        {
             return Err(actual.into());
         }
         fs::write(dir.join("result.log"), &actual)?;

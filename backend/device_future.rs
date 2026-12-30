@@ -158,8 +158,9 @@ impl Export<'_> {
         if !(1..=3).contains(&args) {
             return Err("expected one to three u32 inputs".into());
         }
-        let mut out=format!("#pragma once\n#include <cuda_runtime.h>\nnamespace gpuir {{\nstruct Input {{ unsigned args[{args}]; }};\nstruct Task {{ unsigned char frame[{size}]; unsigned status,value,wakes,polls,scheduled; }};\n");
+        let mut out=format!("#pragma once\n#include <cuda_runtime.h>\n#include <cstdint>\nnamespace gpuir {{\nstruct Input {{ unsigned args[{args}]; }};\nstruct Task {{ unsigned char frame[{size}]; unsigned status,value,wakes,polls,scheduled; }};\n");
         out += include_str!("task.cuh");
+        out += include_str!("queue.cuh");
         for name in &self.children {
             let i = find(name)?;
             out += &format!("__device__ unsigned child{i}(unsigned char* frame,unsigned& wakes)");

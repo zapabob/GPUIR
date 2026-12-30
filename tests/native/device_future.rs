@@ -88,5 +88,95 @@ fn main() -> io::Result<()> {
             assert_ne!(status, 1);
         }
     }
+    linked(&mut out)?;
     out.flush()
+}
+
+// This serial executor deliberately scans every task and uses ordinary
+// arrays for the current and next round. It has no CUDA queue logic.
+fn linked(out: &mut impl Write) -> io::Result<()> {
+    const N: usize = 65539;
+    const WAKE: u32 = 1;
+    const CANCEL: u32 = 2;
+    let mut tasks = Vec::with_capacity(N);
+    let mut edges = Vec::with_capacity(N);
+    for i in 0..N as u32 {
+        let x = i.wrapping_mul(0x9e3779b9);
+        let y = (!i).wrapping_mul(0x10001);
+        tasks.push(Box::pin(device_future::compute(x, y)));
+        // Thousands of immediate completions target task 2. Its own wake
+        // competes with the cancellation from task 0. Other groups form
+        // chains, with terminal callbacks returning to an already ready task.
+        let edge = match i % 4 {
+            0 if i == 0 => (2, CANCEL),
+            0 => (2, WAKE),
+            1 if i % 16 == 5 => (i + 1, CANCEL),
+            1 | 2 => (i + 1, WAKE),
+            _ => (0, WAKE),
+        };
+        edges.push(edge);
+        out.write_all(&edge.0.to_le_bytes())?;
+        out.write_all(&edge.1.to_le_bytes())?;
+    }
+    let mut state = vec![[1u32, 0, 0, 0, 1]; N];
+    let mut events = vec![WAKE; N];
+    let signal = Arc::new(Signal {
+        wakes: AtomicU32::new(0),
+        scheduled: AtomicBool::new(false),
+    });
+    let waker = Waker::from(signal.clone());
+    let mut cx = Context::from_waker(&waker);
+    for round in 0..6 {
+        let mut next = vec![0u32; N];
+        for i in 0..N {
+            let [status, value, wakes, polls, scheduled] = &mut state[i];
+            if *status != 1 || events[i] == 0 {
+                continue;
+            }
+            *scheduled = 0;
+            if events[i] & CANCEL != 0 {
+                *status = 3;
+            } else {
+                *polls += 1;
+                if let Poll::Ready(v) = device_future::tick(tasks[i].as_mut(), &mut cx) {
+                    *status = 0;
+                    *value = v;
+                }
+                *wakes += signal.wakes.swap(0, Relaxed);
+                if signal.scheduled.swap(false, Relaxed) && *status == 1 {
+                    *scheduled = 1;
+                    next[i] |= WAKE;
+                }
+            }
+            if *status != 1 {
+                let (id, bits) = edges[i];
+                if let Some(dest) = next.get_mut(id as usize) {
+                    *dest |= bits;
+                }
+            }
+        }
+        if round == 1 {
+            // External notifications arrive in the same wave as completions.
+            for i in 0..N {
+                let id = i / 8 * 8 + if i % 2 == 0 { 6 } else { 7 };
+                if let Some(dest) = next.get_mut(id) {
+                    *dest |= WAKE;
+                }
+            }
+            assert_eq!(next[6], WAKE | CANCEL);
+            assert_eq!(next[7], WAKE);
+        }
+        if round == 0 {
+            assert_eq!(next[2], WAKE | CANCEL);
+        }
+        for (task, mask) in state.iter().zip(&next) {
+            for v in task.iter().chain([mask]) {
+                out.write_all(&v.to_le_bytes())?;
+            }
+        }
+        events = next;
+    }
+    assert!(events.iter().all(|e| *e == 0));
+    assert!(state.iter().all(|t| t[0] != 1));
+    Ok(())
 }
