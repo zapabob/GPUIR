@@ -7,9 +7,12 @@
 #include <vector>
 
 struct Plan { uint32_t kind, a, b, c, op; };
+#include "allocate.cuh"
 struct Code {
     uint32_t size;
     uint8_t data[4096];
+    unsigned site_count;
+    unsigned sites[48];
     __device__ void byte(unsigned v) {
         if (size < sizeof(data)) data[size] = static_cast<uint8_t>(v);
         ++size;
@@ -80,12 +83,27 @@ struct Code {
         emit(0x44,0x89,0x09,0x89,0x02,0x44,p.op,0xc8,0xc3);
     }
 };
-__global__ void generate(const Plan* plans, Code* results, unsigned n,const unsigned* stream) {
+__global__ void generate(const Plan* plans, Code* results, unsigned n,unsigned* stream) {
     unsigned i=blockIdx.x*blockDim.x+threadIdx.x;
     if (i>=n) return;
     Code& code=results[i];
     code.size=0;
-    if (plans[i].kind==6) code.scalar(plans[i],stream+plans[i].op);
+    if (plans[i].kind==7) {
+        Plan p=plans[i];
+        if (p.b==1) {
+            const unsigned* k=stream+p.op;
+            code.emit(0x49,0xb8);code.imm(k[0]);code.imm(k[1]);
+            code.emit(0x49,0xb9);code.imm(k[2]);code.imm(k[3]);
+        }
+        // (RCX,RDX) op (R8,R9) -> (RAX,RDX). Preserve carry between halves.
+        const unsigned low[]={0,0x01,0x29,0x21,0x09,0x31};
+        const unsigned high[]={0,0x11,0x19,0x21,0x09,0x31};
+        code.emit(0x48,0x89,0xc8,0x4c,low[p.a],0xc0,0x4c,high[p.a],0xca,0xc3);
+    }
+    else if (plans[i].kind==6) {
+        auto instructions=stream+plans[i].op;
+        if (allocate_slots(plans[i],instructions)) code.scalar(plans[i],instructions);
+    }
     else if (plans[i].kind==5) {
         Plan p=plans[i];
         if (p.a!=1) {code.emit(0x69,0xc9);code.imm(p.a);}
@@ -104,23 +122,31 @@ static bool ok(cudaError_t status) {
     return false;
 }
 static bool valid_slot(unsigned s,unsigned argc) {
-    return s<14 || ((s/16==1 || s/16==2) && (s&15)>0 && (s&15)<=argc);
+    return s<64 || ((s>>31) && (s&0xf0)>=16 && (s&0xf0)<=64 && (s&15)>0 && (s&15)<=argc);
 }
 int main() {
     _setmode(_fileno(stdin),_O_BINARY);
     _setmode(_fileno(stdout),_O_BINARY);
     unsigned n=0;
     if (fread(&n,sizeof(n),1,stdin)!=1) return 1;
-    bool extended=(n&0x80000000)!=0;
-    n&=0x7fffffff;
+    bool extended=(n&0xc0000000u)==0xc0000000u;
+    if (!extended && (n&0xc0000000u)) return 1;
+    n&=0x3fffffffu;
     if (!n || n>65535) return 1;
     std::vector<Plan> input(n);
     std::vector<Code> output(n);
     std::vector<unsigned> words;
     for (auto& p:input) {
-        if (fread(&p,sizeof(Plan),1,stdin)!=1 || p.kind<1 || p.kind>6) return 1;
+        if (fread(&p,sizeof(Plan),1,stdin)!=1 || p.kind<1 || p.kind>7) return 1;
+        if (p.kind==7) {
+            if (!extended || p.a<1 || p.a>5 || p.b<1 || p.b>2) return 1;
+            p.op=static_cast<unsigned>(words.size());
+            words.resize(p.op+4);
+            if (fread(words.data()+p.op,sizeof(unsigned),4,stdin)!=4) return 1;
+            continue;
+        }
         if (p.kind!=6) continue;
-        if (!extended || !p.a || p.a>96 || (p.b&255)>4 || p.b>0xf04 || !p.c || p.c>32) return 1;
+        if (!extended || !p.a || p.a>96 || (p.b&255)>4 || (p.b>>16)>3 || !p.c || p.c>32) return 1;
         p.op=static_cast<unsigned>(words.size());
         words.resize(p.op+p.a*8);
         if (fread(words.data()+p.op,sizeof(unsigned)*8,p.a,stdin)!=p.a) return 1;
@@ -128,12 +154,19 @@ int main() {
         for (unsigned i=0;i<p.a;i++) {
             const unsigned* s=words.data()+p.op+i*8;
             unsigned op=s[0]&255;
-            if (s[0]>1535 || (op>24 && op!=30)) return 1;
-            if ((op==0 || op==20 || op==21) ? s[1]>=p.c : !valid_slot(s[1],p.b&255)) return 1;
+            if ((s[0]&0xffff)>0x10ff || op>37 || (op==29 && s[6]>8)) return 1;
+            if (op==37 && (s[4]<5 || s[4]>8)) return 1;
+            if (op>=25 && op<=28 && (!i || s[-8]!=31)) return 1;
+            if ((op==23 || op==24) && (!(s[0]>>16) || (s[0]>>16)>(p.b&255))) return 1;
+            if ((op==0 || op==20 || op==21 || (op>=25 && op<=27)) ? s[1]>=p.c : !valid_slot(s[1],p.b&255)) return 1;
             if ((!valid_slot(s[2],p.b&255) && s[2]!=255) || (!valid_slot(s[3],p.b&255) && s[3]!=255)) return 1;
-            if (op==0 && s[1]!=labels++) return 1;
+            if (op==0) {
+                unsigned bit=1u<<s[1];
+                if (labels&bit) return 1;
+                labels|=bit;
+            }
         }
-        if (labels!=p.c) return 1;
+        if (labels!=(0xffffffffu>>(32-p.c))) return 1;
     }
     unsigned* stream=nullptr;
     cudaDeviceProp device{};
@@ -162,6 +195,8 @@ int main() {
         if (!c.size || c.size>sizeof(c.data)) return 3;
         if (fwrite(&c.size,sizeof(c.size),1,stdout)!=1 ||
             fwrite(c.data,1,c.size,stdout)!=c.size) return 4;
+        if (extended && (fwrite(&c.site_count,sizeof(unsigned),1,stdout)!=1 ||
+            fwrite(c.sites,sizeof(unsigned),c.site_count,stdout)!=c.site_count)) return 4;
     }
     return fflush(stdout)!=0;
 }

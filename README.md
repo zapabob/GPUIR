@@ -17,11 +17,13 @@ call gpu-rustc.cmd --edition=2021 --crate-type=rlib -Copt-level=2 -Clto=off -Cco
 set "GPUIR_GPU_ONLY="
 ```
 
-This mode requires CUDA to emit every function in the library. It rejects split builds, standalone object output, LLVM fallback and panic adapters. The host still runs rustc, checks types and borrows, prepares instructions and packages the object files. The test driver and the generated x86-64 code run on the CPU.
+With `GPUIR_GPU_ONLY=1`, CUDA must emit every function in the library. The back end rejects split builds, standalone object output and LLVM fallback. The host runs rustc, checks types and borrows, lowers MIR and packages the object files. CUDA analyses live values, assigns temporary storage and emits x86-64 instructions and branch fixups. The test driver and the generated code run on the CPU.
 
-The new path handles selected 32-bit and 64-bit signed and unsigned operations, floating-point arithmetic and comparisons, shifts, conversions, branches, loops, primitive generic comparisons, references and guarded slice access. The [examples](examples/scalars.rs) show the supported forms. It accepts at most four argument slots, 32 basic blocks and 96 instructions per function. Up to 14 MIR locals fit, including the return value. Floating-point operations and two-component arguments reduce that limit. The existing specialised paths have their own limits.
+The suite checks 64 functions on each card. It covers loops, floating-point comparisons, checked integer arithmetic, selected generic functions, records, tuples and multiple slices, including 8-bit and 16-bit elements. For 128-bit integers, the [wide integer tests](tests/native/wide.rs) cover wrapping addition and subtraction, bitwise operations and a full-width constant. These operations require a single binary expression with no overflow checks remaining in MIR. The [feature tests](tests/native/features.rs) also run with both panic strategies. Generated failure paths transfer control to existing Rust runtime functions. The unwind test checks that the caller drops its guard. The abort test checks the diagnostic and exit status in a separate process.
 
-Rust support remains partial. In particular, a bounds check that still needs a panic path, an arbitrary trait implementation, a destructor or an async state machine may prevent direct generation. Keep overflow checks enabled when required by your program.
+The general instruction path accepts up to four logical arguments, 32 basic blocks and 96 instructions per function. It shares seven temporary slots amongst values with disjoint lifetimes. Some functions exceed these limits even after optimisation. The specialised paths have separate limits.
+
+Rust support remains partial. The suite checks that division by a variable `u128` divisor fails to compile even when fallback is requested. Arbitrary trait implementations, destructors within generated functions and async state machines can also prevent direct generation. Keep overflow checks enabled when required by your program.
 
 ## Try the command-line tool
 

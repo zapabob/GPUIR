@@ -330,8 +330,12 @@ pub fn plan(g: &Graph) -> Option<Plan> {
     Some([3, a, k, cc, op])
 }
 
-// Only leaf code is emitted here. One read-only executable .text, no relocations.
-pub fn compile(batch: &Batch, path: &Path) -> std::io::Result<()> {
+// Stackless functions may tail-jump to the Rust panic runtime.
+pub fn compile(
+    tcx: rustc_middle::ty::TyCtxt<'_>,
+    batch: &Batch,
+    path: &Path,
+) -> std::io::Result<()> {
     use std::io::Error;
     let exe = std::env::var_os("GPUIR_NATIVE").ok_or(Error::other("missing CUDA generator"))?;
     if !Path::new(&exe).is_absolute() || batch.is_empty() || batch.len() > 65535 {
@@ -343,7 +347,8 @@ pub fn compile(batch: &Batch, path: &Path) -> std::io::Result<()> {
         .spawn()?;
     let mut input = child.stdin.take().ok_or(Error::other("CUDA stdin"))?;
     let extended = batch.iter().any(|(_, p)| p.len() > 5);
-    let header = batch.len() as u32 | if extended { 0x8000_0000 } else { 0 };
+    // Extended format v2 includes panic fixups after each function.
+    let header = batch.len() as u32 | if extended { 0xc000_0000 } else { 0 };
     input.write_all(&header.to_le_bytes())?;
     for (_, p) in batch {
         for v in p {
@@ -359,7 +364,8 @@ pub fn compile(batch: &Batch, path: &Path) -> std::io::Result<()> {
     let mut text = Vec::new();
     let mut symbols = Vec::new();
     let mut strings = vec![0u8; 4];
-    for (name, _) in batch {
+    let mut sites = crate::panic_sites::Sites::default();
+    for (name, program) in batch {
         let mut size = [0; 4];
         data.read_exact(&mut size)?;
         let len = u32::from_le_bytes(size) as usize;
@@ -378,17 +384,33 @@ pub fn compile(batch: &Batch, path: &Path) -> std::io::Result<()> {
         }
         symbols.extend((text.len() as u32).to_le_bytes());
         symbols.extend([1, 0, 0x20, 0, 2, 0]);
+        let base = text.len() as u32;
         text.extend_from_slice(&data[..len]);
         text.resize(text.len().next_multiple_of(16), 0xcc);
         data = &data[len..];
+        if extended {
+            sites.read(
+                &mut data,
+                program,
+                base,
+                &text[base as usize..base as usize + len],
+            )?;
+        }
     }
     if !data.is_empty() {
         return Err(Error::other("extra CUDA data"));
     }
+    sites.finish(tcx, &mut text, &mut strings, batch.len() as u32)?;
+    symbols.extend(sites.symbols);
+    let reloc = sites.relocations;
     let mut header = [0u8; 64];
     header[..4].copy_from_slice(&[0x64, 0x86, 1, 0]);
-    header[8..12].copy_from_slice(&(64 + text.len() as u32).to_le_bytes());
-    header[12..16].copy_from_slice(&(batch.len() as u32).to_le_bytes());
+    header[8..12].copy_from_slice(&(64 + text.len() as u32 + reloc.len() as u32).to_le_bytes());
+    header[12..16].copy_from_slice(&((symbols.len() / 18) as u32).to_le_bytes());
+    if !reloc.is_empty() {
+        header[44..48].copy_from_slice(&(64 + text.len() as u32).to_le_bytes());
+        header[52..54].copy_from_slice(&((reloc.len() / 10) as u16).to_le_bytes());
+    }
     header[20..25].copy_from_slice(b".text");
     header[36..40].copy_from_slice(&(text.len() as u32).to_le_bytes());
     header[40] = 64;
@@ -396,7 +418,7 @@ pub fn compile(batch: &Batch, path: &Path) -> std::io::Result<()> {
     let size = strings.len() as u32;
     strings[..4].copy_from_slice(&size.to_le_bytes());
     let mut out = std::fs::File::create_new(path)?;
-    for part in [&header[..], &text, &symbols, &strings] {
+    for part in [&header[..], &text, &reloc, &symbols, &strings] {
         out.write_all(part)?;
     }
     eprintln!("GPUIR CUDA leaves={}", batch.len());

@@ -1,5 +1,5 @@
-//! This crate deliberately requires a type outside the GPU subset.
+//! Variable 128-bit division is outside the direct GPU subset.
 #[inline(never)]
-pub fn wide(value: u128) -> u128 {
-    value ^ 0x1234
+pub fn wide(value: u128, divisor: u128) -> u128 {
+    value / divisor
 }

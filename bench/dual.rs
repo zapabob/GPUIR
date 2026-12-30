@@ -19,8 +19,20 @@ fn check(dir: &Path, uuid: &str, name: &str, arch: &str) -> Result<()> {
         ("kernels", "backend", 5),
         ("recurrences", "recurrences", 5),
         ("scalars", "scalars", 16),
-        ("features", "", 0),
+        ("records", "records", 5),
+        ("layout", "layout", 3),
+        ("features", "features", 12),
+        ("features_abort", "features", 12),
+        ("checked", "checked", 3),
+        ("integer_checks", "integer_checks", 8),
+        ("wide", "wide", 7),
+        ("unsupported", "", 0),
     ] {
+        let (source, panic) = if case == "features_abort" {
+            ("features", "-Cpanic=abort")
+        } else {
+            (case, "-Cpanic=unwind")
+        };
         let lib = dir.join(format!("lib{case}.rlib"));
         let result = compiler()?
             .env("CUDA_VISIBLE_DEVICES", uuid)
@@ -30,8 +42,18 @@ fn check(dir: &Path, uuid: &str, name: &str, arch: &str) -> Result<()> {
             .env_remove("GPUIR_COMPOSE")
             .env_remove("GPUCC")
             .arg(format!("-Zcodegen-backend={}", plugin.display()))
-            .args(["--crate-type=rlib", "-Coverflow-checks=no"])
-            .arg(format!("examples/{case}.rs"))
+            .arg("--crate-type=rlib")
+            .arg(panic)
+            .arg(if matches!(case, "checked" | "integer_checks") {
+                "-Coverflow-checks=yes"
+            } else {
+                "-Coverflow-checks=no"
+            })
+            .arg(if count == 0 {
+                "tests/native/unsupported.rs".to_owned()
+            } else {
+                format!("examples/{source}.rs")
+            })
             .arg("-o")
             .arg(&lib)
             .output()?;
@@ -42,7 +64,11 @@ fn check(dir: &Path, uuid: &str, name: &str, arch: &str) -> Result<()> {
         );
         fs::write(dir.join(format!("{case}.log")), &log)?;
         if count == 0 {
-            if result.status.success() || !log.contains("no fallback permitted") || lib.exists() {
+            if result.status.success()
+                || !log.contains("unsupported type u128")
+                || log.contains("LLVM fallback")
+                || lib.exists()
+            {
                 return Err(format!("expected rejection: {log}").into());
             }
             println!("{arch} rejected unsupported crate with LLVM fallback requested");
@@ -62,9 +88,10 @@ fn check(dir: &Path, uuid: &str, name: &str, arch: &str) -> Result<()> {
         }
         let exe = dir.join(format!("{case}.exe"));
         if !compiler()?
+            .arg(panic)
             .arg(format!("tests/native/{test}.rs"))
             .arg("--extern")
-            .arg(format!("{case}={}", lib.display()))
+            .arg(format!("{source}={}", lib.display()))
             .arg("-o")
             .arg(&exe)
             .status()?
@@ -72,7 +99,7 @@ fn check(dir: &Path, uuid: &str, name: &str, arch: &str) -> Result<()> {
         {
             return Err("test build failed".into());
         }
-        let run = Command::new(exe).output()?;
+        let run = Command::new(&exe).output()?;
         if !run.status.success() {
             return Err(format!(
                 "{case} failed {:?} {}",
@@ -81,8 +108,24 @@ fn check(dir: &Path, uuid: &str, name: &str, arch: &str) -> Result<()> {
             )
             .into());
         }
+        if case == "features_abort" {
+            let failure = Command::new(&exe).arg("bounds").output()?;
+            fs::write(dir.join("abort.log"), &failure.stderr)?;
+            if failure.status.success()
+                || failure.status.code() == Some(42)
+                || !String::from_utf8_lossy(&failure.stderr)
+                    .contains("index out of bounds: the len is 0 but the index is 0")
+            {
+                return Err("expected bounds panic followed by abort".into());
+            }
+        }
         let verdict = String::from_utf8(run.stdout)?;
-        if !verdict.contains("65536") {
+        let expected = match case {
+            "checked" => "147 arithmetic",
+            "integer_checks" => "558 signed",
+            _ => "65536",
+        };
+        if !verdict.contains(expected) {
             return Err("missing test completion".into());
         }
         fs::write(dir.join(format!("{case}.txt")), &verdict)?;

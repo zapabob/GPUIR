@@ -5,8 +5,10 @@ __device__ void store_slot(unsigned slot, unsigned reg) {
         unsigned arg=slot&15;
         if (arg==4) emit(0x4c,0x89,0xc2);
         else emit(0x48,0x8b,0x54,0x24,8+8*arg);
-        if (slot>=32) byte(0x48);
-        emit(0x89,0x02);
+        unsigned width=slot&0xf0;
+        if (width==32) byte(0x48);
+        if (width==64) byte(0x66);
+        emit(width==48?0x88:0x89,0x82);imm((slot>>8)&0x7fffff);
     } else if (slot < 4) {
         emit(reg>=8?0x4c:0x48,0x89,0x44+((reg&7)<<3),0x24,8+slot*8);
     } else if (slot < 8) {
@@ -22,8 +24,11 @@ __device__ void load_slot(unsigned slot, unsigned reg, const unsigned* literal) 
         unsigned arg=slot&15;
         if (arg==4) emit(0x4c,0x89,0xc2);
         else emit(0x48,0x8b,0x54,0x24,8+8*arg);
-        if (slot>=32) byte(0x48);
-        emit(0x8b,0x02+(reg<<3));
+        unsigned width=slot&0xf0;
+        if (width==32) byte(0x48);
+        if (width>=48) emit(0x0f,width==48?0xb6:0xb7);
+        else byte(0x8b);
+        byte(0x82+(reg<<3));imm((slot>>8)&0x7fffff);
     } else if (slot < 4) {
         emit(0x48,0x8b,0x44+(reg<<3),0x24,8+slot*8);
     } else if (slot < 8) {
@@ -54,6 +59,7 @@ __device__ void scalar(Plan p,const unsigned* stream) {
     // Near branches have a fixed width. The first pass determines every target.
     for (unsigned pass=0;pass<2;pass++) {
         size=0;
+        site_count=0;
         for (unsigned j=0;j<(p.b&255);j++) {
             if (p.b&(256u<<j)) {
                 emit(0x66,0x48,0x0f,0x7e,0xc0+(j<<3));
@@ -66,12 +72,66 @@ __device__ void scalar(Plan p,const unsigned* stream) {
             bool wide=(s[0]&256)!=0,sign=(s[0]&512)!=0;
             if (op==0) {offsets[d]=size;continue;}
             if (op==20) {byte(0xe9);imm(offsets[d]-size-4);continue;}
+            if (op==31) continue;
+            if (op==37) {
+                emit(0x48,0x8b,0x44,0x24,8*s[4]);
+                store_slot(d,0);continue;
+            }
+            if (op==28) {
+                // &str is RCX:RDX, with track_caller in R8. The terminating
+                // jump skips the literal bytes placed after the instruction.
+                emit(0x48,0x8d,0x0d);imm(17);byte(0xba);imm(s[4]);
+                emit(0x4c,0x8d,0x05);imm(0);byte(0xe9);
+                sites[site_count++]=size;imm(0);continue;
+            }
+            if (op==29) {
+                for (unsigned j=0;j<s[6];j++) byte(s[4+j/4]>>(8*(j%4)));
+                continue;
+            }
             load_slot(s[2],0,s+4);
+            if (op>=25 && op<=27) {
+                // Keep RSP unchanged. The diverging Rust routine unwinds straight
+                // to the caller, which owns the four home slots on Win64.
+                if (op==25) {
+                    load_slot(s[3],1,s+6);
+                    emit(0x48,0x39,0xc8,0x0f,0x82);imm(offsets[d]-size-4);
+                    emit(0x48,0x89,0xca,0x48,0x89,0xc1,0x4c,0x8d,0x05);
+                } else {
+                    emit(0x84,0xc0,0x0f,s[6]?0x85:0x84);imm(offsets[d]-size-4);
+                    emit(0x48,0x8d,0x0d);
+                }
+                imm(0);byte(0xe9);sites[site_count++]=size;imm(0);
+                continue;
+            }
+            if (op==32 || op==33) {
+                load_slot(s[3],1,s+6);
+                if (sign) {if (wide) byte(0x48);byte(0x99);}
+                else emit(0x31,0xd2);
+                if (wide) byte(0x48);
+                emit(0xf7,sign?0xf9:0xf1);
+                if (op==33) emit(0x48,0x89,0xd0);
+                store_slot(d,0);continue;
+            }
+            if (op>=34 && op<=36) {
+                load_slot(s[3],1,s+6);
+                if (wide) byte(0x48);
+                if (op==36) emit(0xf7,sign?0xe9:0xe1);
+                else emit(op==34?0x01:0x29,0xc8);
+                emit(0x0f,sign?0x90:0x92,0xc0,0x0f,0xb6,0xc0);
+                store_slot(d,0);continue;
+            }
             if (op==23 || op==24) {
                 if (op==24) load_slot(s[3],1,s+6);
-                load_slot(1,2,s+4);
-                if (wide) byte(0x48);
-                emit(op==23?0x8b:0x89,op==23?0x04:0x0c,wide?0xc2:0x82);
+                load_slot(s[0]>>16,2,s+4);
+                if (s[0]&0x1800) {
+                    bool word=(s[0]&0x1000)!=0;
+                    if (op==23) emit(0x0f,word?0xb7:0xb6,0x04);
+                    else {if (word) byte(0x66);emit(word?0x89:0x88,0x0c);}
+                    byte(word?0x42:0x02);
+                } else {
+                    if (wide) byte(0x48);
+                    emit(op==23?0x8b:0x89,op==23?0x04:0x0c,wide?0xc2:0x82);
+                }
                 if (op==23) store_slot(d,0);
                 continue;
             }

@@ -24,6 +24,7 @@ mod bridge;
 mod graph;
 mod lower;
 mod native;
+mod panic_sites;
 mod scalar;
 mod split;
 
@@ -101,7 +102,7 @@ impl CodegenBackend for Backend {
             } else {
                 obj.with_extension("native.obj")
             };
-            native::compile(&source.native, &path)
+            native::compile(tcx, &source.native, &path)
                 .unwrap_or_else(|e| tcx.sess.dcx().fatal(format!("GPUIR native: {e}")));
             (!source.only_native).then_some(path)
         } else {

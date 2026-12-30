@@ -121,13 +121,26 @@ pub fn unit(tcx: TyCtxt<'_>) -> Result<crate::bridge::Unit, String> {
                 return Err("repeated codegen symbol".into());
             }
             if strict
+                && sig.abi() == ExternAbi::Rust
+                && abi.args.len() == body.arg_count
+                && matches!(abi.ret.mode, PassMode::Direct(_))
+                && abi
+                    .args
+                    .iter()
+                    .all(|a| matches!(a.mode, PassMode::Direct(_)))
+            {
+                if let Some(plan) = crate::scalar::wide_integer(body) {
+                    programs.push((name, plan));
+                    continue;
+                }
+            }
+            if strict
                 && abi.args.len() == body.arg_count
                 && matches!(abi.ret.mode, PassMode::Direct(_))
                 && abi.args.iter().enumerate().all(|(i, a)| {
                     matches!(a.mode, PassMode::Direct(_))
-                        || (i == 0
-                            && matches!(a.mode, PassMode::Pair(..))
-                            && crate::scalar::pair(body))
+                        || (matches!(a.mode, PassMode::Pair(..))
+                            && crate::scalar::pair(body, i + 1))
                 })
             {
                 // Preserve the closed-form reduction and register-resident loop

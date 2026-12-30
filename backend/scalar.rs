@@ -11,6 +11,8 @@ pub fn required() -> bool {
 fn flags(t: ty::Ty<'_>) -> Option<u32> {
     Some(match t.kind() {
         ty::Bool | ty::Uint(ty::UintTy::U32) => 0,
+        ty::Uint(ty::UintTy::U8) => 0x800,
+        ty::Uint(ty::UintTy::U16) => 0x1000,
         ty::Int(ty::IntTy::I32) => 0x200,
         ty::Uint(ty::UintTy::U64 | ty::UintTy::Usize) => 0x100,
         ty::Int(ty::IntTy::I64 | ty::IntTy::Isize) => 0x300,
@@ -20,6 +22,14 @@ fn flags(t: ty::Ty<'_>) -> Option<u32> {
     })
 }
 
+fn memory_width(t: ty::Ty<'_>) -> Option<u32> {
+    Some(match flags(t)? {
+        0x800 => 48,
+        0x1000 => 64,
+        m if m & 256 != 0 => 32,
+        _ => 16,
+    })
+}
 fn slot(p: Place<'_>) -> Option<u32> {
     p.projection.is_empty().then_some(p.local.index() as u32)
 }
@@ -86,9 +96,10 @@ pub fn forwarded<'tcx>(tcx: TyCtxt<'tcx>, body: &Body<'tcx>) -> Option<String> {
     Some(tcx.symbol_name(callee).name.to_string())
 }
 
-pub fn pair(body: &Body<'_>) -> bool {
-    body.arg_count > 0
-        && match body.local_decls[Local::from_usize(1)].ty.kind() {
+pub fn pair(body: &Body<'_>, pos: usize) -> bool {
+    pos > 0
+        && pos <= body.arg_count
+        && match body.local_decls[Local::from_usize(pos)].ty.kind() {
             ty::Tuple(f) => {
                 f.len() == 2
                     && f.iter()
@@ -101,32 +112,107 @@ pub fn pair(body: &Body<'_>) -> bool {
         }
 }
 
-fn index(p: Place<'_>) -> Option<u32> {
+fn pair_component(body: &Body<'_>, p: Place<'_>) -> bool {
+    p.projection.is_empty() && pair(body, p.local.index())
+}
+fn index(p: Place<'_>, body: &Body<'_>) -> Option<u32> {
     match p.projection[..] {
-        [ProjectionElem::Deref, ProjectionElem::Index(i)] if p.local.index() == 1 => {
+        [ProjectionElem::Deref, ProjectionElem::Index(i)] if pair(body, p.local.index()) => {
             Some(i.index() as u32)
         }
         _ => None,
     }
 }
 
+// Rust on the pinned Win64 target passes each 128-bit integer in two GPRs.
+// Only match a single, side-effect-free operation with the original operand order.
+pub fn wide_integer(body: &Body<'_>) -> Option<Vec<u32>> {
+    let t = body.return_ty();
+    if !matches!(
+        t.kind(),
+        ty::Uint(ty::UintTy::U128) | ty::Int(ty::IntTy::I128)
+    ) || !matches!(body.arg_count, 1 | 2)
+        || body.args_iter().any(|a| body.local_decls[a].ty != t)
+        || body.basic_blocks.len() != 1
+    {
+        return None;
+    }
+    let bb = &body.basic_blocks[START_BLOCK];
+    if !matches!(bb.terminator.kind, TerminatorKind::Return) {
+        return None;
+    }
+    let [stmt] = bb.statements.as_slice() else {
+        return None;
+    };
+    let StatementKind::Assign(assign) = &stmt.kind else {
+        return None;
+    };
+    let (dst, Rvalue::BinaryOp(op, args)) = &**assign else {
+        return None;
+    };
+    if slot(*dst)? != 0 || operand(&args.0)?.0 != 1 {
+        return None;
+    }
+    let kind = match op {
+        BinOp::Add | BinOp::AddUnchecked => 1,
+        BinOp::Sub | BinOp::SubUnchecked => 2,
+        BinOp::BitAnd => 3,
+        BinOp::BitOr => 4,
+        BinOp::BitXor => 5,
+        _ => return None,
+    };
+    let value = match &args.1 {
+        Operand::Constant(c) if body.arg_count == 1 => {
+            c.const_.try_to_scalar_int()?.to_bits_unchecked()
+        }
+        rhs if body.arg_count == 2 && operand(rhs)?.0 == 2 => 0,
+        _ => return None,
+    };
+    let mut plan = vec![7, kind, body.arg_count as u32, 0, 0];
+    plan.extend((0..4).map(|i| (value >> (32 * i)) as u32));
+    Some(plan)
+}
+
 pub fn lower<'tcx>(tcx: TyCtxt<'tcx>, body: &Body<'tcx>) -> Option<Vec<u32>> {
-    if body.arg_count > 4 || body.local_decls.len() > 14 || body.basic_blocks.len() > 32 {
+    translate(tcx, body, 0)
+}
+fn translate<'tcx>(tcx: TyCtxt<'tcx>, body: &Body<'tcx>, depth: u8) -> Option<Vec<u32>> {
+    if depth > 3 {
         return None;
     }
-    // XMM4 and XMM5 are scratch for floating-point operations. Reserve XMM3
-    // for the second ABI component of the first argument when it is a pair.
-    let paired = pair(body);
-    if paired && (body.local_decls.len() > 11 || body.arg_count > 3) {
+    let mut next_label = body.basic_blocks.len() as u32;
+    if body.arg_count > 4 || body.local_decls.len() > 59 || body.basic_blocks.len() > 32 {
         return None;
     }
+    // Reserve slots 60..63 for the second components of ABI pairs.
+    let paired = (1..=body.arg_count).any(|i| pair(body, i));
+    let mut locals = body.local_decls.len() as u32;
+    let mut overflow = [None; 63];
     for (i, decl) in body.local_decls.iter().enumerate() {
-        if paired && i == 1 {
+        if i > body.arg_count
+            && matches!(decl.ty.kind(),ty::Tuple(f) if f.len()==2 && f[0].is_integral() && flags(f[0]).is_some() && f[1].is_bool())
+        {
+            if locals >= 59 {
+                return None;
+            }
+            overflow[i] = Some(locals);
+            locals += 1;
             continue;
+        }
+        if (pair(body, i)) || (i > body.arg_count && decl.ty.is_never()) {
+            continue;
+        }
+        if i <= body.arg_count && flags(decl.ty).is_some_and(|m| m >= 0x800) {
+            return None;
         }
         if let ty::Ref(_, t, m) = decl.ty.kind() {
             if i == 0 || (i > body.arg_count && m.is_mut()) || t.is_bool() {
                 return None;
+            }
+            if i <= body.arg_count
+                && matches!(t.kind(),ty::Adt(def,_) if def.is_struct() && !def.repr().packed())
+            {
+                continue;
             }
             flags(t)?;
         } else if i > body.arg_count
@@ -138,23 +224,52 @@ pub fn lower<'tcx>(tcx: TyCtxt<'tcx>, body: &Body<'tcx>) -> Option<Vec<u32>> {
         } else {
             flags(decl.ty)?;
         }
-        if i <= body.arg_count && decl.ty.is_bool() {
-            return None;
-        }
     }
     let mode = |x: &Operand<'tcx>| flags(x.ty(&body.local_decls, tcx));
     let place = |p: Place<'tcx>| {
         let i = p.local.index();
         match p.projection[..] {
             [] => Some(i as u32),
-            [ProjectionElem::Field(f, _)] if paired && i == 1 && f.index() < 2 => {
-                Some(if f.index() == 0 { 1 } else { 11 })
+            [ProjectionElem::Field(f, _)] if overflow[i].is_some() => {
+                if f.index() == 0 {
+                    Some(i as u32)
+                } else {
+                    overflow[i]
+                }
+            }
+            [ProjectionElem::Field(f, _)] if pair(body, i) && f.index() < 2 => {
+                Some(if f.index() == 0 {
+                    i as u32
+                } else {
+                    64 - i as u32
+                })
+            }
+            [ProjectionElem::Deref, ProjectionElem::Field(field, t)]
+                if i > 0 && i <= body.arg_count =>
+            {
+                let ty::Ref(_, record, _) = body.local_decls[p.local].ty.kind() else {
+                    return None;
+                };
+                if !matches!(record.kind(),ty::Adt(def,_) if def.is_struct() && !def.repr().packed())
+                    || t.is_bool()
+                {
+                    return None;
+                }
+                let layout = tcx
+                    .layout_of(ty::TypingEnv::fully_monomorphized().as_query_input(record))
+                    .ok()?;
+                let offset = layout.fields.offset(field.index()).bytes();
+                if offset > 0x7fffff {
+                    return None;
+                }
+                let width = memory_width(t)?;
+                Some(0x80000000 | (offset as u32) << 8 | width | i as u32)
             }
             [ProjectionElem::Deref]
                 if i > 0 && i <= body.arg_count && body.local_decls[p.local].ty.is_ref() =>
             {
-                let wide = flags(p.ty(&body.local_decls, tcx).ty)? & 256 != 0;
-                Some(i as u32 + if wide { 32 } else { 16 })
+                let width = memory_width(p.ty(&body.local_decls, tcx).ty)?;
+                Some(0x80000000 | i as u32 | width)
             }
             [ProjectionElem::Downcast(_, v), ProjectionElem::Field(f, _)]
                 if v.index() == 1 && f.index() == 0 =>
@@ -168,15 +283,22 @@ pub fn lower<'tcx>(tcx: TyCtxt<'tcx>, body: &Body<'tcx>) -> Option<Vec<u32>> {
         Operand::Copy(p) | Operand::Move(p) => Some((place(*p)?, 0)),
         _ => operand(x),
     };
-    let mut params = (body.arg_count + usize::from(paired)) as u32;
+    let mut params = 0u32;
+    let mut incoming = Vec::new();
     for i in 1..=body.arg_count {
-        if body.local_decls[Local::from_usize(i)]
-            .ty
-            .is_floating_point()
+        if incoming.len() < 4
+            && body.local_decls[Local::from_usize(i)]
+                .ty
+                .is_floating_point()
         {
-            params |= 1 << (7 + i + usize::from(paired));
+            params |= 1 << (8 + incoming.len());
+        }
+        incoming.push(i as u32);
+        if pair(body, i) {
+            incoming.push(64 - i as u32);
         }
     }
+    params |= incoming.len().min(4) as u32;
     let mut words = vec![6, 0, params, body.basic_blocks.len() as u32, 0];
     let mut emit = |op: u32, d: u32, (a, x): (u32, u64), (b, y): (u32, u64)| {
         words.extend([
@@ -191,15 +313,23 @@ pub fn lower<'tcx>(tcx: TyCtxt<'tcx>, body: &Body<'tcx>) -> Option<Vec<u32>> {
         ]);
     };
     let zero = (255, 0);
-    if paired {
-        emit(257, 11, (2, 0), zero);
-        for i in 2..=body.arg_count as u32 {
-            emit(257, i, (i + 1, 0), zero);
+    // Consume each incoming slot before overwriting it with a later argument.
+    for (i, dst) in incoming.into_iter().enumerate() {
+        let src = i as u32 + 1;
+        if src > 4 {
+            emit(37, dst, (255, src as u64), zero);
+        } else if src != dst {
+            emit(257, dst, (src, 0), zero);
+        }
+    }
+    for a in body.args_iter() {
+        if body.local_decls[a].ty.is_bool() {
+            emit(5, a.index() as u32, (a.index() as u32, 0), (255, 1));
         }
     }
     for (id, bb) in body.basic_blocks.iter().enumerate() {
         emit(0, id as u32, zero, zero);
-        let mut refs = [None; 14];
+        let mut refs = [None; 63];
         for stmt in &bb.statements {
             let pair = match &stmt.kind {
                 StatementKind::Assign(pair) => pair,
@@ -209,28 +339,38 @@ pub fn lower<'tcx>(tcx: TyCtxt<'tcx>, body: &Body<'tcx>) -> Option<Vec<u32>> {
                 _ => return None,
             };
             if paired {
-                if let Some(idx) = index(pair.0) {
+                if let Some(idx) = index(pair.0, body) {
                     let Rvalue::Use(x, _) = &pair.1 else {
                         return None;
                     };
-                    emit(24 | mode(x)?, 0, (idx, 0), value(x)?);
+                    emit(
+                        24 | mode(x)? | (pair.0.local.index() as u32) << 16,
+                        0,
+                        (idx, 0),
+                        value(x)?,
+                    );
                     continue;
                 }
             }
             let d = place(pair.0)?;
             match &pair.1 {
                 Rvalue::UnaryOp(UnOp::PtrMetadata, Operand::Copy(p) | Operand::Move(p))
-                    if paired && slot(*p)? == 1 =>
+                    if pair_component(body, *p) =>
                 {
-                    emit(257, d, (11, 0), zero);
+                    emit(257, d, (64 - slot(*p)?, 0), zero);
                 }
                 Rvalue::Use(x @ (Operand::Copy(p) | Operand::Move(p)), _)
-                    if paired && index(*p).is_some() =>
+                    if paired && index(*p, body).is_some() =>
                 {
-                    if d >= 14 {
+                    if d >= 59 {
                         return None;
                     }
-                    emit(23 | mode(x)?, d, (index(*p)?, 0), zero);
+                    emit(
+                        23 | mode(x)? | (p.local.index() as u32) << 16,
+                        d,
+                        (index(*p, body)?, 0),
+                        zero,
+                    );
                 }
                 Rvalue::Aggregate(kind, fields) if fields.len() == 1 => {
                     let AggregateKind::Adt(def, v, ..) = **kind else {
@@ -242,7 +382,7 @@ pub fn lower<'tcx>(tcx: TyCtxt<'tcx>, body: &Body<'tcx>) -> Option<Vec<u32>> {
                     emit(1, d, value(&fields.raw[0])?, zero);
                 }
                 Rvalue::Ref(_, BorrowKind::Shared, src) => {
-                    if d <= body.arg_count as u32 || d >= 14 {
+                    if d <= body.arg_count as u32 || d >= 59 {
                         return None;
                     }
                     refs[d as usize] =
@@ -250,6 +390,9 @@ pub fn lower<'tcx>(tcx: TyCtxt<'tcx>, body: &Body<'tcx>) -> Option<Vec<u32>> {
                 }
                 Rvalue::Use(x, _) => emit(1 | mode(x)?, d, value(x)?, zero),
                 Rvalue::Cast(CastKind::IntToInt, x, t) => {
+                    if flags(*t)? >= 0x800 {
+                        return None;
+                    }
                     let sign_extend = mode(x)? == 0x200 && flags(*t)? & 0x100 != 0;
                     emit(
                         if sign_extend {
@@ -263,6 +406,9 @@ pub fn lower<'tcx>(tcx: TyCtxt<'tcx>, body: &Body<'tcx>) -> Option<Vec<u32>> {
                     );
                 }
                 Rvalue::UnaryOp(op, x) => {
+                    if mode(x)? >= 0x800 {
+                        return None;
+                    }
                     let code = match op {
                         UnOp::Neg => 11,
                         UnOp::Not if x.ty(&body.local_decls, tcx).is_bool() => 12,
@@ -272,11 +418,32 @@ pub fn lower<'tcx>(tcx: TyCtxt<'tcx>, body: &Body<'tcx>) -> Option<Vec<u32>> {
                     emit(code | mode(x)?, d, value(x)?, zero);
                 }
                 Rvalue::BinaryOp(op, args) => {
+                    if mode(&args.0)? >= 0x800 {
+                        return None;
+                    }
+                    if matches!(
+                        op,
+                        BinOp::AddWithOverflow | BinOp::SubWithOverflow | BinOp::MulWithOverflow
+                    ) {
+                        let flag = overflow[pair.0.local.index()]?;
+                        let operation = match op {
+                            BinOp::AddWithOverflow => 2,
+                            BinOp::SubWithOverflow => 3,
+                            _ => 4,
+                        };
+                        let m = mode(&args.0)?;
+                        let (a, b) = (value(&args.0)?, value(&args.1)?);
+                        emit((operation + 32) | m, flag, a, b);
+                        emit(operation | m, d, a, b);
+                        continue;
+                    }
                     let code = match op {
                         BinOp::Add | BinOp::AddUnchecked => 2,
                         BinOp::Sub | BinOp::SubUnchecked => 3,
                         BinOp::Mul | BinOp::MulUnchecked => 4,
                         BinOp::Div if mode(&args.0)? & 0x400 != 0 => 19,
+                        BinOp::Div if mode(&args.0)? & 0x400 == 0 => 32,
+                        BinOp::Rem if mode(&args.0)? & 0x400 == 0 => 33,
                         BinOp::BitAnd => 5,
                         BinOp::BitOr => 6,
                         BinOp::BitXor => 7,
@@ -296,6 +463,176 @@ pub fn lower<'tcx>(tcx: TyCtxt<'tcx>, body: &Body<'tcx>) -> Option<Vec<u32>> {
             }
         }
         match &bb.terminator.kind {
+            TerminatorKind::Call {
+                func: Operand::Constant(f),
+                args,
+                target: None,
+                unwind,
+                ..
+            } if args.len() == 1
+                && !matches!(
+                    unwind,
+                    UnwindAction::Cleanup(_) | UnwindAction::Terminate(_)
+                ) =>
+            {
+                let ty::FnDef(did, _) = f.const_.ty().kind() else {
+                    return None;
+                };
+                if Some(did) != tcx.lang_items().panic_fn() {
+                    return None;
+                }
+                let Operand::Constant(msg) = &args[0].node else {
+                    return None;
+                };
+                let Const::Val(val, _) = msg.const_ else {
+                    return None;
+                };
+                let text = val.try_get_slice_bytes_for_diagnostics(tcx)?;
+                if text.len() > 512 {
+                    return None;
+                }
+                let pos = bb.terminator.source_info.span.source_callsite().lo().0;
+                emit(31, 0, (255, pos as u64), zero);
+                emit(28, 0, (255, text.len() as u64), zero);
+                for chunk in text.chunks(8) {
+                    let mut bytes = [0; 8];
+                    bytes[..chunk.len()].copy_from_slice(chunk);
+                    emit(
+                        29,
+                        0,
+                        (255, u64::from_le_bytes(bytes)),
+                        (255, chunk.len() as u64),
+                    );
+                }
+            }
+            TerminatorKind::Call {
+                func: Operand::Constant(f),
+                args,
+                destination,
+                target: Some(to),
+                unwind,
+                ..
+            } if !matches!(
+                unwind,
+                UnwindAction::Cleanup(_) | UnwindAction::Terminate(_)
+            ) && matches!(f.const_.ty().kind(),ty::FnDef(id,_) if id.is_local() && matches!(tcx.def_kind(id),rustc_hir::def::DefKind::Fn)) =>
+            {
+                let ty::FnDef(did, types) = f.const_.ty().kind() else {
+                    return None;
+                };
+                let env = ty::TypingEnv::fully_monomorphized();
+                let inst = ty::Instance::try_resolve(tcx, env, did, types.skip_binder()).ok()??;
+                if !matches!(inst.def, ty::InstanceKind::Item(_))
+                    || !matches!(
+                        tcx.fn_sig(did).skip_binder().skip_binder().abi(),
+                        rustc_abi::ExternAbi::Rust
+                    )
+                {
+                    return None;
+                }
+                let callee = inst
+                    .try_instantiate_mir_and_normalize_erasing_regions(
+                        tcx,
+                        env,
+                        ty::EarlyBinder::bind(tcx, tcx.instance_mir(inst.def).clone()),
+                    )
+                    .ok()?;
+                if callee.arg_count != args.len()
+                    || callee
+                        .args_iter()
+                        .any(|a| flags(callee.local_decls[a].ty).is_none())
+                {
+                    return None;
+                }
+                let sub = translate(tcx, &callee, depth + 1)?;
+                let base = locals;
+                let remap = |id: u32| {
+                    if id == 255 {
+                        Some(id)
+                    } else if id + base < 59 {
+                        Some(id + base)
+                    } else {
+                        None
+                    }
+                };
+                if next_label + sub[3] > 32 {
+                    return None;
+                }
+                for (i, arg) in args.iter().enumerate() {
+                    emit(
+                        1 | mode(&arg.node)?,
+                        remap(i as u32 + 1)?,
+                        value(&arg.node)?,
+                        zero,
+                    );
+                }
+                for t in sub[5..].as_chunks::<8>().0 {
+                    let op = t[0] & 255;
+                    if op == 22 {
+                        emit(
+                            1 | flags(callee.return_ty())?,
+                            place(*destination)?,
+                            (base, 0),
+                            zero,
+                        );
+                        emit(20, to.index() as u32, zero, zero);
+                        continue;
+                    }
+                    let d = match op {
+                        0 | 20 | 21 | 25..=27 => t[1] + next_label,
+                        28 | 29 | 31 => 0,
+                        23 | 24 => return None,
+                        _ => remap(t[1])?,
+                    };
+                    emit(
+                        t[0],
+                        d,
+                        (remap(t[2])?, t[4] as u64 | ((t[5] as u64) << 32)),
+                        (remap(t[3])?, t[6] as u64 | ((t[7] as u64) << 32)),
+                    );
+                }
+                next_label += sub[3];
+            }
+            TerminatorKind::Assert {
+                cond,
+                expected,
+                msg,
+                target,
+                unwind,
+                ..
+            } if !matches!(
+                unwind,
+                UnwindAction::Cleanup(_) | UnwindAction::Terminate(_)
+            ) =>
+            {
+                let pos = bb.terminator.source_info.span.source_callsite().lo().0;
+                let kind = match &**msg {
+                    AssertKind::Overflow(BinOp::Add, ..) => 40,
+                    AssertKind::Overflow(BinOp::Sub, ..) => 41,
+                    AssertKind::Overflow(BinOp::Mul, ..) => 42,
+                    AssertKind::Overflow(BinOp::Div, ..) => 43,
+                    AssertKind::Overflow(BinOp::Rem, ..) => 44,
+                    AssertKind::OverflowNeg(..) => 45,
+                    AssertKind::Overflow(BinOp::Shl, ..) => 46,
+                    AssertKind::Overflow(BinOp::Shr, ..) => 47,
+                    _ => 0,
+                };
+                emit(31, 0, (255, pos as u64), (255, kind));
+                let to = target.index() as u32;
+                match &**msg {
+                    _ if kind != 0 => emit(26, to, value(cond)?, (255, *expected as u64)),
+                    AssertKind::BoundsCheck { len, index } if *expected => {
+                        emit(25, to, value(index)?, value(len)?)
+                    }
+                    AssertKind::DivisionByZero(_) => {
+                        emit(26, to, value(cond)?, (255, *expected as u64))
+                    }
+                    AssertKind::RemainderByZero(_) => {
+                        emit(27, to, value(cond)?, (255, *expected as u64))
+                    }
+                    _ => return None,
+                }
+            }
             TerminatorKind::Call {
                 func: Operand::Constant(f),
                 args,
@@ -346,15 +683,7 @@ pub fn lower<'tcx>(tcx: TyCtxt<'tcx>, body: &Body<'tcx>) -> Option<Vec<u32>> {
             _ => return None,
         }
     }
-    if body.local_decls.len() > 12
-        && words[5..]
-            .as_chunks::<8>()
-            .0
-            .iter()
-            .any(|op| op[0] & 0x400 != 0)
-    {
-        return None;
-    }
+    words[3] = next_label;
     words[1] = ((words.len() - 5) / 8) as u32;
     (words[1] <= 96).then_some(words)
 }

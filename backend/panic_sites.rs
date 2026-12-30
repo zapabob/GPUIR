@@ -1,0 +1,127 @@
+//! Relocations for diverging calls emitted by CUDA. Location data and the file name
+//! share one aligned, read-only allocation in the COFF section.
+use rustc_middle::ty::{self, TyCtxt};
+use std::{
+    collections::BTreeMap,
+    io::{self, Error, Read},
+};
+
+#[derive(Default)]
+pub struct Sites {
+    pub relocations: Vec<u8>,
+    pub symbols: Vec<u8>,
+    targets: BTreeMap<String, u32>,
+    pub locations: Vec<(u32, u32, u32)>,
+}
+
+fn read_word(data: &mut &[u8]) -> io::Result<u32> {
+    let mut bytes = [0; 4];
+    data.read_exact(&mut bytes)?;
+    Ok(u32::from_le_bytes(bytes))
+}
+
+impl Sites {
+    pub fn read(
+        &mut self,
+        data: &mut &[u8],
+        program: &[u32],
+        base: u32,
+        code: &[u8],
+    ) -> io::Result<()> {
+        let mut count = read_word(data)?;
+        if count > 48 {
+            return Err(Error::other("too many CUDA panic sites"));
+        }
+        for pair in program[5..].as_chunks::<8>().0.windows(2) {
+            let op = pair[1][0];
+            if !(25..=28).contains(&op) {
+                continue;
+            }
+            if pair[0][0] != 31 || count == 0 {
+                return Err(Error::other("missing CUDA panic site"));
+            }
+            let off = read_word(data)? as usize;
+            if off < 8 || code.get(off - 5..off + 4) != Some(&[0, 0, 0, 0, 0xe9, 0, 0, 0, 0]) {
+                return Err(Error::other("invalid CUDA panic fixup"));
+            }
+            let kind = if pair[0][6] != 0 { pair[0][6] } else { op };
+            self.locations.push((base + off as u32, kind, pair[0][4]));
+            count -= 1;
+        }
+        if count != 0 {
+            return Err(Error::other("extra CUDA panic site"));
+        }
+        Ok(())
+    }
+    fn reloc(&mut self, offset: u32, index: u32, kind: u16) {
+        self.relocations.extend(offset.to_le_bytes());
+        self.relocations.extend(index.to_le_bytes());
+        self.relocations.extend(kind.to_le_bytes());
+    }
+    pub fn finish(
+        &mut self,
+        tcx: TyCtxt<'_>,
+        text: &mut Vec<u8>,
+        strings: &mut Vec<u8>,
+        first: u32,
+    ) -> io::Result<()> {
+        if self.locations.len() > 21844 {
+            return Err(Error::other("COFF relocation limit"));
+        }
+        for (offset, op, pos) in std::mem::take(&mut self.locations) {
+            let lang = tcx.lang_items();
+            let did = match op {
+                25 => lang.panic_bounds_check_fn(),
+                26 => lang.panic_const_div_by_zero(),
+                27 => lang.panic_const_rem_by_zero(),
+                28 => lang.panic_fn(),
+                40 => lang.panic_const_add_overflow(),
+                41 => lang.panic_const_sub_overflow(),
+                42 => lang.panic_const_mul_overflow(),
+                43 => lang.panic_const_div_overflow(),
+                44 => lang.panic_const_rem_overflow(),
+                45 => lang.panic_const_neg_overflow(),
+                46 => lang.panic_const_shl_overflow(),
+                47 => lang.panic_const_shr_overflow(),
+                _ => None,
+            }
+            .ok_or(Error::other("missing panic lang item"))?;
+            let name = tcx
+                .symbol_name(ty::Instance::mono(tcx, did))
+                .name
+                .to_string();
+            let mut target = first + (self.symbols.len() / 18) as u32;
+            if let Some(index) = self.targets.get(&name) {
+                target = *index;
+            } else {
+                self.symbols.extend([0u8; 4]);
+                self.symbols.extend((strings.len() as u32).to_le_bytes());
+                strings.extend(name.bytes());
+                strings.push(0);
+                self.symbols.extend([0, 0, 0, 0, 0, 0, 0x20, 0, 2, 0]);
+                self.targets.insert(name, target);
+            }
+            let loc = tcx
+                .sess
+                .source_map()
+                .lookup_char_pos(rustc_span::BytePos(pos));
+            let filename = loc.file.name.prefer_remapped_unconditionally().to_string();
+            text.resize(text.len().next_multiple_of(8), 0);
+            let start = text.len() as u32;
+            let local = first + (self.symbols.len() / 18) as u32;
+            self.symbols.extend(*b".loc\0\0\0\0");
+            self.symbols.extend(start.to_le_bytes());
+            self.symbols.extend([1, 0, 0, 0, 3, 0]);
+            // Location { file: &str, line: u32, col: u32 } for the pinned nightly.
+            text.extend(24u64.to_le_bytes());
+            text.extend((filename.len() as u64).to_le_bytes());
+            text.extend((loc.line as u32).to_le_bytes());
+            text.extend((loc.col.0 as u32 + 1).to_le_bytes());
+            text.extend(filename.bytes());
+            self.reloc(offset - 5, local, 4); // AMD64_REL32, LEA
+            self.reloc(offset, target, 4); // AMD64_REL32, JMP
+            self.reloc(start, local, 1); // AMD64_ADDR64, file pointer
+        }
+        Ok(())
+    }
+}

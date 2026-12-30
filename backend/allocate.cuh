@@ -1,0 +1,58 @@
+// The instruction graph is private to one CUDA thread. Slots 0..4 are fixed
+// by the calling convention and all remaining virtual locals may share storage.
+using Live = unsigned long long;
+__device__ Live local_bit(unsigned slot) {
+    return slot<64 ? (1ULL<<slot) : 0;
+}
+__device__ bool branch(unsigned op) {
+    return op==20 || op==21 || (op>=25 && op<=27);
+}
+__device__ bool assigns(unsigned op) {
+    return op!=0 && !branch(op) && op!=22 && op!=24 && op!=28 && op!=29 && op!=31;
+}
+__device__ bool allocate_slots(Plan plan,unsigned* stream) {
+    unsigned labels[32]={};
+    Live in[97]={}, conflict[64]={}, active=0;
+    for(unsigned i=0;i<plan.a;i++) {
+        auto s=stream+8*i;
+        if ((s[0]&255)==0) labels[s[1]]=i;
+    }
+    // Iterate to a fixed point, including loop-carried values and switch edges.
+    bool changed=true;
+    for (unsigned pass=0;pass<=plan.a && changed;pass++) {
+        changed=false;
+        for (unsigned i=plan.a;i--!=0;) {
+            auto s=stream+8*i;
+            unsigned op=s[0]&255;
+            Live out=(op==20 || op==22 || (op>=25 && op<=28))?0:in[i+1];
+            if (branch(op)) out|=in[labels[s[1]]];
+            Live def=assigns(op)?local_bit(s[1]):0;
+            Live use=local_bit(s[2])|local_bit(s[3]);
+            Live next=(out&~def)|use;
+            if (next!=in[i]) {changed=true;in[i]=next;}
+            active|=def|use;
+            if (def) conflict[s[1]]|=out&~def;
+        }
+    }
+    if (changed) return false;
+    unsigned physical[64]={};
+    for (unsigned v=0;v<5;v++) physical[v]=v;
+    for (unsigned v=5;v<64;v++) {
+        if (!(active&local_bit(v))) continue;
+        unsigned taken=0;
+        for (unsigned j=5;j<v;j++) {
+            if ((conflict[v]&local_bit(j)) || (conflict[j]&local_bit(v)))
+                taken|=1u<<physical[j];
+        }
+        unsigned r=5;
+        while(r<12 && (taken&(1u<<r))) ++r;
+        if (r==12) return false;
+        physical[v]=r;
+    }
+    for (unsigned i=0;i<plan.a;i++) {
+        auto s=stream+i*8;
+        if (assigns(s[0]&255) && s[1]<64) s[1]=physical[s[1]];
+        for (unsigned j=2;j<=3;j++) if (s[j]<64) s[j]=physical[s[j]];
+    }
+    return true;
+}
