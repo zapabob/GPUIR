@@ -1,6 +1,28 @@
 #![no_std]
 extern crate alloc;
 use alloc::{string::String, sync::Arc, vec::Vec};
+#[repr(align(256))]
+pub struct Aligned(pub u32);
+#[inline(never)]
+pub fn empty_aligned() -> Vec<Aligned> {
+    Vec::new()
+}
+#[inline(never)]
+pub fn empty_units() -> Vec<()> {
+    Vec::new()
+}
+#[inline(never)]
+pub fn empty_text() -> String {
+    String::new()
+}
+#[inline(never)]
+pub fn take_text(s: &mut String) -> String {
+    core::mem::take(s)
+}
+#[inline(never)]
+pub fn take_vec(v: &mut Vec<u64>) -> Vec<u64> {
+    core::mem::take(v)
+}
 #[inline(never)]
 pub fn exchange(v: &mut Vec<u64>, new: Vec<u64>) -> Vec<u64> {
     core::mem::replace(v, new)

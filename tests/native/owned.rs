@@ -8,6 +8,19 @@ fn vector_id<T>(v: &Vec<T>) -> (*const T, usize, usize) {
 }
 
 fn main() {
+    let mut aligned = owned::empty_aligned();
+    assert_eq!(vector_id(&aligned), vector_id(&Vec::new()));
+    aligned.push(owned::Aligned(42));
+    assert_eq!(aligned[0].0, 42);
+    let mut empty = owned::empty_units();
+    assert_eq!(vector_id(&empty), vector_id(&Vec::new()));
+    empty.push(());
+    assert_eq!(empty.len(), 1);
+    let mut text = owned::empty_text();
+    assert_eq!(string_id(&text), string_id(&String::new()));
+    let mut numbers = Vec::new();
+    assert!(owned::take_vec(&mut numbers).is_empty());
+    assert!(owned::take_text(&mut text).is_empty());
     assert!(owned::optional(None).is_none());
     assert_eq!(owned::relay(String::new()), "");
     assert!(owned::buffer(Vec::new()).is_empty());
@@ -17,6 +30,18 @@ fn main() {
     assert_eq!(original, vector_id(&units));
 
     for i in 0..65536u32 {
+        numbers.push(u64::from(i));
+        let id = vector_id(&numbers);
+        let old = owned::take_vec(&mut numbers);
+        assert_eq!(vector_id(&old), id);
+        assert_eq!(old, [u64::from(i)]);
+        assert_eq!(vector_id(&numbers), vector_id(&Vec::new()));
+        text.push_str("はくあ");
+        let id = string_id(&text);
+        let old = owned::take_text(&mut text);
+        assert_eq!(string_id(&old), id);
+        assert_eq!(old, "はくあ");
+        assert_eq!(string_id(&text), string_id(&String::new()));
         let mut a = String::with_capacity((i % 79) as usize);
         if i % 4 != 0 {
             a.push_str("はくあ🐾\0");

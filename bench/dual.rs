@@ -33,7 +33,7 @@ fn check(dir: &Path, uuid: &str, name: &str, arch: &str) -> Result<()> {
         ("wide", "wide", 48),
         ("wide_flow", "wide_flow", 2),
         ("literals", "literals", 15),
-        ("owned", "owned", 19),
+        ("owned", "owned", 24),
         ("unsupported_owned", "", 0),
         ("callbacks", "callbacks", 7),
         ("guards", "guards", 6),

@@ -29,7 +29,9 @@ The length of a string counts UTF-8 bytes. For a slice, it counts elements. Taki
 
 ### Moving owned strings and vectors
 
-The [owned buffer examples](../examples/owned.rs) transfer existing `String` and `Vec<T>` values. They cover `String::into_bytes`, length queries, `mem::replace`, tuple reordering, `Option<String>` and `Result<Vec<u64>, String>`. CUDA generates the host instructions that move the buffer descriptor. The allocation and its contents stay in the caller's address space.
+The [owned buffer examples](../examples/owned.rs) construct empty strings and vectors and transfer existing buffers. They cover `String::into_bytes`, length queries, `mem::take`, `mem::replace`, tuple reordering, `Option<String>` and `Result<Vec<u64>, String>`. CUDA generates the host instructions that move the buffer descriptor. The allocation and its contents stay in the caller's address space.
+
+For `Vec::new` and `String::new`, the backend reads the empty buffer constant from rustc. It preserves the alignment of the dangling pointer and accepts only two complete integer words without relocations. After `mem::take`, the caller can reuse the empty value whilst retaining ownership of the original allocation.
 
 This path checks the pinned compiler's 24-byte vector layout and requires a zero-sized allocator. It moves the two words of internal buffer state together, without depending on their order. The length comes from rustc's field offset. The [caller tests](../tests/native/owned.rs) compare addresses, lengths and capacities, mutate returned buffers and track reference counts across destruction.
 

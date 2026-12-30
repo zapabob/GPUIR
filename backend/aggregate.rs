@@ -41,6 +41,55 @@ pub(crate) fn buffer_ref<'t>(tcx: TyCtxt<'t>, t: ty::Ty<'t>) -> Option<ty::Ty<'t
     let layout = tcx.layout_of(env.as_query_input(inner)).ok()?;
     vector(layout.field(&LayoutCx::new(tcx, env), 0).ty).then_some(inner)
 }
+// Empty RawVec uses an aligned, provenance-free dangling address. Preserve
+// rustc's physical order and reject relocations, padding and overlapping words.
+fn buffer_words<'t>(
+    tcx: TyCtxt<'t>,
+    val: ConstValue,
+    t: ty::Ty<'t>,
+    at: u64,
+    words: &mut [Option<u64>; 2],
+) -> Option<()> {
+    let env = ty::TypingEnv::fully_monomorphized();
+    let layout = tcx.layout_of(env.as_query_input(t)).ok()?;
+    let size = layout.size.bytes();
+    if size == 0 {
+        return Some(());
+    }
+    if at.checked_add(size)? > 16 {
+        return None;
+    }
+    if let Some(bits) = val.try_to_scalar_int() {
+        if size != 8 || at % 8 != 0 {
+            return None;
+        }
+        let slot = words.get_mut((at / 8) as usize)?;
+        if slot
+            .replace(bits.to_bits_unchecked().try_into().ok()?)
+            .is_some()
+        {
+            return None;
+        }
+        return Some(());
+    }
+    if !matches!(t.kind(), ty::Adt(def, _) if def.is_struct()) {
+        return None;
+    }
+    let parts = tcx.try_destructure_mir_constant_for_user_output(val, t)?;
+    if parts.fields.len() != layout.fields.count() {
+        return None;
+    }
+    for (i, &(field, ty)) in parts.fields.iter().enumerate() {
+        buffer_words(
+            tcx,
+            field,
+            ty,
+            at.checked_add(layout.fields.offset(i).bytes())?,
+            words,
+        )?;
+    }
+    Some(())
+}
 #[derive(Clone)]
 enum Literal {
     Bits(u64),
@@ -557,6 +606,20 @@ impl Node {
     ) -> Option<()> {
         match op {
             Operand::Copy(p) | Operand::Move(p) => self.transfer(place(vars, *p)?, out),
+            Operand::Constant(c) if self.opaque => {
+                let val = c
+                    .const_
+                    .eval(tcx, ty::TypingEnv::fully_monomorphized(), c.span)
+                    .ok()?;
+                let mut words = [None; 2];
+                buffer_words(tcx, val, c.const_.ty(), 0, &mut words)?;
+                let [first, second] = self.fields.as_slice() else {
+                    return None;
+                };
+                out.mov(first, (255, words[0]?));
+                out.mov(second, (255, words[1]?));
+                Some(())
+            }
             Operand::Constant(c) if self.niche.is_some() => {
                 let t = c.const_.ty();
                 let val = c
