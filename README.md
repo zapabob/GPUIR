@@ -1,87 +1,28 @@
+![Hakua, the silver-haired, cat-eared mascot from Strata, holding a glowing processor above her palm. GPUIR — Rust code generation on CUDA.](docs/assets/hakua-gpuir.png)
+
 # GPUIR
 
-**GPUIR uses an NVIDIA GPU to compile Rust for Windows x64.** The resulting library runs on the CPU. The experimental compiler back end works with a pinned version of rustc. A separate command-line tool lets you explore a small intermediate representation shared by C and Rust.
+**GPUIR is an experimental Rust compiler back end for Windows x64.** It batches functions on an NVIDIA GPU and produces a Rust library that runs on the CPU. You can also run a restricted set of Rust futures directly on CUDA.
 
-[Download the source](https://github.com/zapabob/GPUIR/releases/tag/v0.8.0) · [Build a library](#build-a-library) · [Check both GPUs](#check-both-gpus) · [Explore the IR](#explore-the-ir)
+[Download v0.9.0](https://github.com/zapabob/GPUIR/releases/tag/v0.9.0) · [Build a library](#build-a-library) · [Try Strata](#try-strata) · [Technical guide](docs/guide.md)
 
-## What runs where
+## What the GPU compiles
 
-| Stage | Work |
-| --- | --- |
-| rustc on the CPU | Checks types and borrows, specialises generic functions and produces optimised MIR. |
-| GPUIR on the CPU | Reads layouts and control flow, then groups supported functions into a batch. |
-| CUDA on the GPU | Selects x86-64 instructions, assigns temporary storage and lays out code and function symbols in parallel. |
-| CPU and GPU | rustc resolves panic symbols and source locations. CUDA generates the COFF headers, relocations and Win64 unwind tables. The host checks the layout and writes the object file. |
+Rustc checks types and borrows, specialises generic functions and produces optimised MIR on the CPU. GPUIR reads the layouts and control flow. CUDA then selects x86-64 instructions, allocates temporary storage and builds COFF objects with relocations and Windows unwind records.
 
-Version 0.8.0 adds an optional CUDA executor for batches of Rust futures, task transfers between two different GPUs and wider support for 128-bit integer arithmetic. **Rust support is partial.** The [Win64 example](examples/futures.rs) runs on the CPU. The [device example](examples/device_future.rs) runs its polling loop on the GPU.
+**Rust support is partial.** In strict mode an unsupported function stops the build. In split mode you choose which functions CUDA must compile, and LLVM handles the rest. The [technical guide](docs/guide.md#limits-of-direct-generation) lists the limits of each path.
 
-## Run a batch of futures on CUDA
+## New in 0.9.0
 
-After installing the pinned toolchain below, run `device-test.cmd` in Command Prompt on a machine with both test cards. This optional path generates a CUDA header alongside the Win64 library. The [example](examples/device_future.rs) takes two owned integers and performs arithmetic between zero, one or two suspension points.
-
-The [runner](bench/device.rs) compiles the header with nvcc. Each task keeps its frame in device memory between launches. A single CUDA thread at a time has exclusive access to the frame. The runner checks 65,539 tasks on each card against a [reference executor](tests/native/device_future.rs) built with ordinary rustc. It compares the result, task state, wake count, poll count and outstanding notification after each of five rounds. It also checks the Win64 library against the same trace. Logs and generated code are under `target\device` by default. Set `GPUIR_NVME_DIR` to an existing absolute directory on an NVMe drive to put these files and the reference traces there. The runner compares the two files in chunks.
-
-The [CUDA driver](bench/device.cu) starts each batch with `gpuir::start`. Choose how to continue it.
-
-- `gpuir::step` polls every pending task once per launch.
-- `gpuir::drive` polls new tasks and those with a notification. A child that calls `cx.waker().wake_by_ref()` schedules its own task on the device. Repeated notifications count separately but request a single further poll. The per-task poll budget limits work in one launch. If the budget runs out, the task retains its notification.
-- `gpuir::dispatch` consumes a queue of task indices. A completed or cancelled task can send an event to another task. Tasks that wake themselves also enter the next queue. Repeated posts reserve one entry per task, with cancellation taking precedence.
-
-The example's first child wakes its parent twice. The second waits for the driver to set a byte in a notification mask. A cancellation mask takes precedence over either event. The masks must remain stable throughout the launch. The tests cover manual polling, budgets of one and four, and a launch with a zero budget.
-
-### Deliver events between tasks
-
-The [queue implementation](backend/queue.cuh) uses two disjoint buffers. Allocate and zero `1 + 2 * task_count` unsigned words for each queue. Set each queue's capacity to the number of tasks. Use `seed` to schedule the first round. Supply one optional completion route per task as an array of `Event` records, or pass a null pointer to disable routing. Each record names a destination task and carries `Wake`, `Cancel` or both. A zero mask disables that route.
-
-Call `dispatch` once per round and swap the queues. The host can submit several rounds without reading back the queue length. Device code may post events to the next queue from multiple streams. Order producers after the queue has been cleared and before its next consumer using CUDA events. Never write to the queue being consumed.
-
-The linked-task test runs six rounds on each card, with two streams and eight repetitions. It checks queue membership, cancellation, duplicate notifications and the state of every task against a serial Rust executor. The driver submits the rounds. The GPU determines which tasks to poll within each round.
-
-### Run until the queue is empty
-
-On devices that support cooperative launch, [`gpuir::run`](backend/scheduler.cuh) can initialise the tasks and consume several waves in one kernel launch. The GPU swaps the queues after a grid-wide barrier. It stops when the input queue is empty or the wave limit is reached. The poll budget for each task must be positive.
-
-Pass a device pointer to the input for a new batch. For a subsequent launch, keep the same tasks, queues and `Progress` allocation and pass a null input. The low bit of `Progress::waves` selects the next queue. An empty queue may contain no work even when a task is still waiting. Post new events to that queue between launches. Keep both queues exclusive to the cooperative kernel during a launch. The [test](bench/scheduler_test.cuh) checks one launch against individual checkpoints and restarts an idle batch.
-
-### Share work between two different GPUs
-
-The [two-card example](bench/peer.cu) divides 262,147 tasks between two CUDA devices in proportion to their streaming multiprocessor counts. Each card starts its share, exchanges the task frames with the other card and finishes the incoming work. The two cards retain separate memory allocations. This is application-level CUDA scheduling. It does not enable graphics SLI or change the driver.
-
-From Command Prompt, choose an existing directory on a local NVMe drive and expose exactly two CUDA devices. For example, if `D:` is your NVMe volume, run
-
-```bat
-mkdir D:\GPUIR-temp
-set "GPUIR_NVME_DIR=D:\GPUIR-temp"
-call peer-test.cmd
-```
-
-| Mode | Transfer policy |
-| --- | --- |
-| `peer-test.cmd` or `peer-test.cmd nvme` | Require an NVMe file in both directions. |
-| `peer-test.cmd auto` | Query peer access separately for each direction. Use NVMe when the driver reports no access. |
-| `peer-test.cmd direct` | Require CUDA peer access in both directions. Exit with code 3 if unavailable. |
-
-The [transfer code](backend/peer.cuh) uses a temporary file with unbuffered, write-through I/O and deletes it on close. A single 64 KiB pageable window transfers the payload in chunks. CUDA, Windows and the compiler still use host memory. This route does not provide direct GPU-to-storage DMA. The program compares 256 device-computed checksums before using the transferred data. These checks detect many accidental errors but cannot guarantee correct operation on faulty hardware.
-
-The test pair reported no direct peer access in either direction. We verified bidirectional NVMe transfers, refusal of a SATA destination and rejection of a direct-only request. The direct transfer path still needs a compatible pair.
-
-### Export a header
-
-To generate the header yourself, build the tools below, set `GPUIR_NATIVE` and `GPUIR_GPU_ONLY` as shown, then run these commands. Choose a fresh absolute output path each time.
-
-```bat
-set "GPUIR_CUDA_FUTURE=%CD%\target\task.cuh"
-call gpu-rustc.cmd --edition=2021 --crate-type=rlib -Cpanic=abort -Copt-level=2 -Clto=off -Ccodegen-units=1 -Coverflow-checks=no --out-dir target examples\device_future.rs
-set "GPUIR_CUDA_FUTURE="
-```
-
-Export requires a single concrete coroutine with one to three owned `u32` inputs and a `u32` result. The polling wrapper makes the resume function available to the compiler. The back end recognises the pinned compiler's inlined `Context::waker` and `Waker::wake_by_ref` calls in a child future. Cloning a waker, invoking arbitrary host callbacks, performing I/O and retaining borrowed inputs or destructors are unsupported. Cancelling a task discards its remaining computation.
+- **Error handling.** Follow a multi-field error through two uses of `?` in [faults.rs](examples/faults.rs). The generated code copies only the active variant, including nested values such as `Result<Option<Flagged>, Fault>`.
+- **Trait calls.** [conversions.rs](examples/conversions.rs) shows a user-defined `From` conversion, an overloaded `+` operator and two implementations of a generic trait bound.
+- **Selective compilation.** Build a function inside an existing Rust crate without extracting it into a separate library. The [Strata example](#try-strata) uses the original source files.
 
 ## Build a library
 
-You need Windows x64, Rustup, Visual Studio 2022 Build Tools with the x64 C++ tools and Windows SDK, and an NVIDIA GPU. We tested CUDA Toolkit 13.5 with an RTX 3080 and an RTX 5060 Ti. The build targets `sm_86` and `sm_120`. If Visual Studio is installed outside its usual directory, use an x64 Native Tools command prompt.
+You need Windows x64, Rustup, Visual Studio 2022 Build Tools with the C++ x64 tools and Windows SDK, and an NVIDIA GPU. The supplied scripts target the RTX 3080 (`sm_86`) and RTX 5060 Ti (`sm_120`). We tested CUDA Toolkit 13.5.
 
-Run the following in **Command Prompt** at the repository root. GPUIR uses private rustc interfaces. Keep the DLL and its clients on the same nightly, and rebuild the DLL and CUDA generator together when upgrading. Version 0.8.0 extends the instruction format. Rebuild both components before using the new operations.
+Open **Command Prompt** at the repository root. If Visual Studio is in a custom location, use its x64 Native Tools prompt. The source archive includes neither the compiler toolchain nor prebuilt binaries.
 
 ```bat
 set "RUSTUP_HOME=%CD%\target\rustup"
@@ -96,47 +37,13 @@ rustc --edition=2021 tests\native\backend.rs --extern kernels=target\libkernels.
 target\check-kernels.exe
 ```
 
-The compiler should report `GPUIR CUDA leaves=5`. The test should report `65536 inputs passed`. The example deliberately uses wrapping arithmetic. Leave overflow checks enabled when your program relies on them. The local toolchain lives under `target`, so `cargo clean` removes it.
+Look for `GPUIR CUDA leaves=5` in the compiler output and `65536 inputs passed` from the test. The [five functions](examples/kernels.rs) use wrapping arithmetic. Keep overflow checks enabled in code that relies on them.
 
-With `GPUIR_GPU_ONLY=1`, every function in the library must use direct CUDA generation. An unsupported function stops compilation even if `GPUIR_ALLOW_LLVM=1` is set. The test driver uses ordinary rustc. You do not need gpucc for this example or the dual-device suite.
+GPUIR uses private rustc interfaces. Rebuild the DLL and CUDA generator together when changing versions. The local Rustup installation lives under `target`, so `cargo clean` removes it. Open a fresh prompt for the following tests to clear the strict-mode settings.
 
-## Check both GPUs
+## Try Strata
 
-Run `dual-test.cmd` after installing the pinned toolchain. The [runner](bench/dual.rs) selects each card by UUID and checks the model and compute capability reported by CUDA. It requires both models listed above. Set `GPUIR_NVME_DIR` to your NVMe scratch directory to put the test libraries, executables and results under its `dual` subdirectory. The default is `target\dual`. Unlike the peer transfer test, the dual runner does not check the storage bus.
-
-For version 0.8.0, **146 functions passed on each card**, counting the functions tested under both panic strategies once. All 15 generated COFF objects matched byte for byte, including their relocations and unwind records. The suite also checks that four unsupported crates fail to compile.
-
-| Area | What the tests cover |
-| --- | --- |
-| [Scalars](tests/native/scalars.rs) and [loops](tests/native/backend.rs) | Arithmetic, floating-point comparisons, slice access, empty inputs and updates through mutable references |
-| [Aggregates](tests/native/aggregates.rs) | Generic records, nested tuples, fixed arrays, explicit enum tags and selected two-variant layouts that use a spare field value |
-| [Calls](tests/native/callbacks.rs) | Recursion, function pointers, virtual dispatch and a panic crossing 64 recursive frames |
-| [Destructors](tests/native/guards.rs) | Up to three live guards, normal return and six unwind paths |
-| [Futures](tests/native/futures.rs) | 65,536 inputs, two suspension points, wake counts, cancellation and cleanup after a panic |
-| [Object layout](bench/layout.rs) | Code alignment and symbol names for 8,193 functions, checked against a serial implementation |
-
-For a separate [COFF boundary test](bench/coff.rs), leave `GPUIR_NATIVE` set and run the following on a machine with CUDA devices 0 and 1.
-
-```bat
-rustc --edition=2021 --test bench\coff.rs -o target\coff-test.exe
-target\coff-test.exe
-```
-
-The test checks all 65,534 synthetic relocation records at the supported limit. It also checks rejection of 65,535 records and inconsistent cleanup descriptors.
-
-## Build the Strata GGUF helper (development version)
-
-The development back end accepts `Option<T>` and `Result<T, E>` arguments and return values with 32-bit and 64-bit integer payloads. For `Result<u64, i32>` and `Result<u32, i64>`, the pinned compiler passes a pointer. GPUIR uses rustc’s field offsets and reads only the active variant. Equal-width payloads use a register pair or the corresponding stack slots.
-
-The [scalar tests](tests/native/scalars.rs) cover pattern matching, propagation of the first error with `?`, signed error widening from `i32` to `i64` and a mixed-width argument in the seventh ABI slot.
-
-The [conversion examples](examples/conversions.rs) use local implementations of `From` and `Add`, an inherent method and two implementations of a generic function’s trait bound. GPUIR resolves each static call to its concrete implementation. The [tests](tests/native/conversions.rs) check inlined and separately compiled conversions, including a panic caught by the caller. This path accepts `#[repr(transparent)]` wrappers with a single 32-bit or 64-bit integer field and no destructor. Multi-field errors and 128-bit payloads remain outside this path.
-
-The [compound error examples](examples/faults.rs) pass records with an offset and an error code through `?`. They include an inlined `From` conversion between two record layouts and a nested `Result<Option<Flagged>, Fault>`. The aggregate back end copies only the fields of the active variant. It preserves the shared storage when `None` is encoded in a Boolean field. The [tests](tests/native/faults.rs) check all three outcomes of the nested result and which error survives two successive uses of `?`.
-
-The development suite checks 197 distinct functions per card, counting each panic strategy only once. These additions are not in the 0.8.0 archive.
-
-After building the compiler, run the following in Command Prompt. Use an existing NVMe directory without spaces. The [runner](bench/strata.rs) reads the helper's Git tree from [Strata at 4b6a340d7](https://github.com/zapabob/Strata/tree/4b6a340d757d344969846df129b417b51636f44d/terminal/crates/strata-gguf-preflight). Your local clone must contain that tree. The checkout stays untouched.
+The [Strata runner](bench/strata.rs) builds the GGUF preflight tool from a [pinned Strata revision](https://github.com/zapabob/Strata/tree/4b6a340d757d344969846df129b417b51636f44d/terminal/crates/strata-gguf-preflight). It reads the files from Git and leaves your checkout untouched. You need both test cards, Git, a local clone containing that revision and an existing NVMe directory without spaces. Adjust these paths to suit your machine.
 
 ```bat
 set STRATA_REPO=C:\src\Strata
@@ -144,81 +51,23 @@ set GPUIR_NVME_DIR=D:\GPUIR-temp
 strata-test.cmd
 ```
 
-For each card, the runner compiles the original library and command-line sources unchanged. CUDA generates the x86-64 code for `scalar_bytes` within the library. LLVM handles the remaining functions and the command-line program. A separate test harness compares 65,537 inputs with an LLVM reference alongside the helper’s eleven tests. The runner also checks that a missing selection fails and that both executables return the same protocol 1 response for a small GGUF file.
+CUDA generates the x86-64 code for `scalar_bytes`. LLVM compiles the remaining functions. The runner compares 65,537 inputs with an LLVM reference, runs the helper’s eleven tests and checks the protocol 1 response. This covers the GGUF helper only. See [build details and output paths](docs/guide.md#strata-build-details).
 
-The runner sets `GPUIR_SPLIT=native` and `GPUIR_FUNCTIONS=scalar_bytes`. Supply a comma-separated list of local free-function paths to select other functions. Use one code generation unit, disable incremental compilation and LTO, and pass `-Zinline-mir=no` to keep the selected function available. Missing or unsupported selections fail the build. These settings apply to the pinned nightly compiler.
+## Check both GPUs
 
-Look under the printed evidence directory for `sm_86\release\strata-gguf-preflight.exe` and `sm_120\release\strata-gguf-preflight.exe`. This test covers the helper only. The desktop application and inference engine have separate builds.
-
-## Limits of direct generation
-
-- The general instruction path accepts up to four logical arguments, 32 basic blocks and 96 instructions per function. It shares seven temporary slots between values with disjoint lifetimes. Specialised paths have their own limits.
-- The aggregate path requires constant array indices and at most four argument registers, including any hidden return pointer. It rejects packed records. The 32-block limit includes branches introduced to copy enum variants. A [negative test](tests/native/unsupported_arms.rs) checks that an oversized dispatch is rejected.
-- [Wide arithmetic](tests/native/wide.rs) supports wrapping addition, subtraction and multiplication, bitwise operations, negation, shifts and comparisons on `u128` and `i128` values. The [examples](examples/wide.rs) include a loop with a conditional update, a multiway `match` and a division guarded by `if b == 0`.
-- A function with a 128-bit argument, result or intermediate may combine signed and unsigned integers of different widths. The [examples](examples/wide.rs) include a signed 32-bit argument followed by a 128-bit argument, a product widened from two smaller arguments and a comparison returning `bool`. The generator truncates each intermediate to its Rust width before extending it for the next operation. For example, `-1i8 as u128` yields `u128::MAX`, whereas `-1i8 as u8 as u128` yields 255.
-- The wide integer path accepts up to 63 integer or Boolean arguments under the pinned Rust ABI. A 128-bit value can straddle the last argument register and the first stack slot. For signatures with three or more arguments, the generator saves the register arguments in the Win64 home space and reads unmodified arguments directly from the incoming area. The [examples](examples/wide.rs) cover a split pair, a loop that updates stack arguments and a function that returns its 63rd argument.
-- The [CUDA allocator](backend/wide_sequence.cuh) follows both successors of a branch and repeats its analysis until the live values at every loop entry are stable. The limits are 48 instructions including branches and checks, 64 MIR locals including arguments and the result, seven slot pairs for working values and 4,096 bytes of machine code. At 63 arguments there is no room for additional MIR temporaries. The [boundary tests](tests/native/wide_slots.rs) check that the generator rejects truncated signatures, invalid type codes, invalid branch targets and reads of uninitialised values.
-- Expressions may combine division and remainder with other operations, as in `(a / b).wrapping_mul(a % b)`. The [Win64 division loop](backend/wide_div.cuh) rounds the signed quotient towards zero. The remainder takes the dividend's sign. The back end preserves the order and source locations of Rust's checks for zero divisors and signed overflow. A check shared by several operations runs once. Arbitrary user assertions remain unsupported on this path.
-- The tested futures return `Poll<u32>` and may await a child backed by a single boolean. Arbitrary coroutine layouts, trait implementations and destructors that can panic remain outside the tested subset.
-
-## Explore the IR
-
-The standalone tool needs only Rust and Cargo. Run these examples in PowerShell to inspect an expression and emit a CUDA device function with overflow checks.
-
-```powershell
-cargo test --offline --locked
-Get-Content examples/formula.c | cargo run --offline -- c ir
-Get-Content examples/formula.rs | cargo run --offline -- rust-check cuda
-```
-
-### Input and output
-
-The CLI reads one function from standard input. Choose `c`, `rust-wrap`, `rust-check` or `mir` as the input language and `ir`, `c` or `cuda` as the output. To compile several functions together, use the following in Command Prompt.
-
-```bat
-cargo build --offline
-rustc --crate-type lib -C overflow-checks=no --emit mir examples\choose.rs -o target\choose.mir
-target\debug\gpuir batch mir target\choose.mir c examples\formula.c > target\pair.c
-```
-
-A batch accepts 1–128 language and file pairs. It validates every input before emitting C. Symbols follow the input order, starting at `gpuir_0`. The single-function symbol is `gpuir`. A call to `int gpuir_0(unsigned a, unsigned b, unsigned *out)` returns 1 on success. Checked arithmetic returns 0 on failure and leaves the writable output unchanged.
-
-The source readers accept the signatures in [examples](examples), two unsigned 32-bit arguments, decimal constants, parentheses, addition, subtraction and multiplication. A single conditional may compare the arguments using equality or unsigned less-than. The textual MIR reader accepts a limited subset of rustc output. Its format is compiler-dependent. The input limit is 65,536 bytes, expression depth is limited to 64 and each block may contain up to 1,024 instructions.
-
-The first two value identifiers denote the arguments. Instruction `i` defines value `i + 2`. Each operand refers to an earlier value, except the immediate in a constant instruction. Wrapping arithmetic is modulo 2³². Checked evaluation retains the first failure. The printed IR is intended for inspection and may change.
-
-## Other compilation modes
-
-Open a fresh Command Prompt to leave strict mode. These optional paths can use a separate Win64-capable build of gpucc. Set `GPUCC` to its absolute path or place it at `..\gpucc\build-win\gpucc.exe`. The source archive omits gpucc, the Rust toolchain and compiled binaries.
+The [dual-device suite](bench/dual.rs) selects each GPU by UUID and checks the device reported by CUDA. In v0.9.0, each card passed **197 distinct functions** and rejected six unsupported crates. All **17 COFF objects** matched byte for byte across the two cards. The function count includes each function once even when tested under both panic strategies.
 
 | Command | What it checks |
 | --- | --- |
-| `backend-test.cmd` | Loops, references, cross-crate linking, borrow errors and rejection of unsupported types |
-| `feature-test.cmd` | Generics, slices, tuples, structures, checked arithmetic and panic handling |
-| `split-test.cmd` | A mixed executable, virtual calls, async cancellation, cleanup and field offsets |
-| `native-test.cmd` | Direct CUDA generation, comparison with LLVM and a second set of recurrence tests |
-| `native.cmd` | Four functions from the standalone tool, compiled through gpucc |
-| `smoke.cmd` | CUDA device execution against a C reference in an x64 developer prompt |
+| `dual-test.cmd` | Direct code generation, cross-crate execution, object comparison and rejection tests |
+| `device-test.cmd` | [CUDA polling and scheduling](docs/guide.md#run-a-batch-of-futures-on-cuda) against a Rust reference |
+| `peer-test.cmd nvme` | [Two-way transfer](docs/guide.md#share-work-between-two-different-gpus) of suspended tasks between different GPUs |
+| `strata-test.cmd` | A mixed CUDA and LLVM build of the Strata GGUF helper |
 
-The graph back end can emit C for gpucc and use LLVM adapters for some calling conventions and panic paths. A panic in an adapter may have a different source location or backtrace. The graph path limits each function to 4,096 locals and 4,096 basic blocks.
+Set `GPUIR_NVME_DIR` to an existing local NVMe directory for the transfer test. The two cards tested here reported no direct CUDA peer access. The NVMe path uses a 64 KiB host buffer and requires no graphics SLI.
 
-For a mixed executable, build the DLL first, then run
+## Explore further
 
-```bat
-call gpu-split.cmd --edition=2021 -Copt-level=2 -Coverflow-checks=no examples\split.rs -o target\split.exe
-target\split.exe
-```
-
-Split mode selects local free functions whose names begin with `gpu_` and which survive optimisation. It sends them to gpucc and leaves the rest to LLVM. An unsupported selected function stops the build. The [example](examples/split.rs) uses a non-unwinding virtual method with the signature `extern "C" fn(&self, u32) -> u32`. Use a single code generation unit without incremental compilation or LTO.
-
-For Cargo, `cargo-hybrid.cmd` allows an entire unsupported crate to fall back to LLVM. It reports the reason on standard error. Use a fresh target directory when changing the DLL or compilation mode. The wrapper assumes a project path without spaces.
-
-```bat
-call cargo-hybrid.cmd run --release --offline --locked --manifest-path tests\mixed\Cargo.toml --target-dir target\mixed
-```
-
-## Performance measurements
-
-The [published measurements](bench/results/v0.6.0.csv) are from **v0.6.0**. They measure CPU execution of the [example workload](bench/runtime.rs), excluding compilation and process start-up. On a Ryzen 5 5500F, the median for one million calls each to `mix` and `combined` was 19.28 ms for code generated on an RTX 5060 Ti, 23.89 ms with update composition disabled and 21.11 ms for LLVM.
-
-The [harness](bench/native.rs) rotated the running order and collected 24 samples per configuration. All 72 checksums agreed. The result depends on combining two updates to the same exclusive reference. It does not establish a general speed advantage over LLVM or measure v0.8.0. Run `native-test.cmd` to repeat the comparison.
+- [Inspect the shared C and Rust IR](docs/guide.md#explore-the-ir) with Rust and Cargo alone.
+- [Choose a compilation mode](docs/guide.md#other-compilation-modes) for existing projects.
+- [Read the benchmark methodology](docs/guide.md#performance-measurements). The published timings cover a particular v0.6.0 workload. We have no general speed comparison with LLVM for v0.9.0.
