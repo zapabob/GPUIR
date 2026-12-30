@@ -89,7 +89,7 @@ impl CodegenBackend for Backend {
                 tcx.sess.dcx().fatal(format!("GPUIR: {reason}"))
             }
         };
-        if scalar::required()
+        if (scalar::required() || split::native())
             && (!source.only_native || !source.rust.is_empty() || source.native.is_empty())
         {
             tcx.sess.dcx().fatal("GPUIR: direct CUDA generation required for every function, adapters and fallback disabled");
@@ -139,7 +139,11 @@ impl CodegenBackend for Backend {
             llvm_ir: None,
         };
         if split::enabled() {
-            eprintln!("GPUIR: host functions compiled by LLVM, selected functions by gpucc");
+            if split::native() {
+                eprintln!("GPUIR: host functions compiled by LLVM, selected functions by CUDA");
+            } else {
+                eprintln!("GPUIR: host functions compiled by LLVM, selected functions by gpucc");
+            }
             return Box::new(SplitJob(module, self.0.codegen_crate(tcx)));
         }
         let mut modules = vec![module];

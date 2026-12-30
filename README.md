@@ -136,7 +136,11 @@ set GPUIR_NVME_DIR=D:\GPUIR-temp
 strata-test.cmd
 ```
 
-For each card, GPUIR compiles the original body of `scalar_bytes` into a separate Rust library with LLVM fallback disabled. Cargo builds the rest of the helper with the standard compiler. The runner compares 65,537 inputs with the original function, runs the helper's tests and checks that both executables give the same protocol 1 response for a small GGUF file. Look under the printed evidence directory for `sm_86\release\strata-gguf-preflight.exe` and `sm_120\release\strata-gguf-preflight.exe`. This test does not build the desktop application or the inference engine.
+For each card, the runner compiles the original library and command-line sources unchanged. CUDA generates the x86-64 code for `scalar_bytes` within the library. LLVM handles the remaining functions and the command-line program. A separate test harness compares 65,537 inputs with an LLVM reference alongside the helper’s eleven tests. The runner also checks that a missing selection fails and that both executables return the same protocol 1 response for a small GGUF file.
+
+The runner sets `GPUIR_SPLIT=native` and `GPUIR_FUNCTIONS=scalar_bytes`. Supply a comma-separated list of local free-function paths to select other functions. Use one code generation unit, disable incremental compilation and LTO, and pass `-Zinline-mir=no` to keep the selected function available. Missing or unsupported selections fail the build. These settings apply to the pinned nightly compiler.
+
+Look under the printed evidence directory for `sm_86\release\strata-gguf-preflight.exe` and `sm_120\release\strata-gguf-preflight.exe`. This test covers the helper only. The desktop application and inference engine have separate builds.
 
 ## Limits of direct generation
 

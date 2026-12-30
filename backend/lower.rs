@@ -18,8 +18,16 @@ pub fn unit(tcx: TyCtxt<'_>) -> Result<crate::bridge::Unit, String> {
         return Err("CUDA future export requires GPUIR_GPU_ONLY=1".into());
     }
     let split = crate::split::enabled();
-    let strict = crate::scalar::required();
-    if strict
+    let native_split = crate::split::native();
+    let requested = crate::split::requested()?;
+    let mut missing = requested.clone();
+    let strict = crate::scalar::required() || native_split;
+    if native_split
+        && (std::env::var_os("GPUIR_NATIVE").is_none() || tcx.sess.codegen_units().as_usize() != 1)
+    {
+        return Err("native split needs GPUIR_NATIVE and -Ccodegen-units=1".into());
+    }
+    if crate::scalar::required()
         && (split
             || tcx.sess.opts.output_types.contains_key(&OutputType::Object)
             || std::env::var_os("GPUIR_NATIVE").is_none())
@@ -59,6 +67,9 @@ pub fn unit(tcx: TyCtxt<'_>) -> Result<crate::bridge::Unit, String> {
     if strict {
         for cgu in tcx.collect_and_partition_mono_items(()).codegen_units {
             for (item, _) in cgu.items() {
+                if native_split && !crate::split::selected(tcx, *item, &requested) {
+                    continue;
+                }
                 let MonoItem::Fn(instance) = item else {
                     continue;
                 };
@@ -75,13 +86,18 @@ pub fn unit(tcx: TyCtxt<'_>) -> Result<crate::bridge::Unit, String> {
     let mut called = std::collections::BTreeSet::new();
     for cgu in tcx.collect_and_partition_mono_items(()).codegen_units {
         for (item, data) in cgu.items() {
-            if split && !crate::split::selected(tcx, *item) {
+            if split && !crate::split::selected(tcx, *item, &requested) {
                 continue;
             }
             let MonoItem::Fn(instance) = item else {
                 return Err("static or global assembly".into());
             };
             let did = instance.def_id();
+            if native_split {
+                let path = rustc_middle::ty::print::with_no_trimmed_paths!(tcx.def_path_str(did));
+                missing.remove(&path);
+                eprintln!("GPUIR CUDA selected={path}");
+            }
             if strict {
                 let internal = matches!(data.linkage, rustc_attr_ir::Linkage::Internal);
                 if let Some(action) = crate::future::lower(
@@ -266,6 +282,11 @@ pub fn unit(tcx: TyCtxt<'_>) -> Result<crate::bridge::Unit, String> {
             graphs.push((graph, sig.abi() == ExternAbi::Rust, pair));
         }
     }
+    if !missing.is_empty() {
+        return Err(format!(
+            "selected functions absent from codegen: {missing:?}"
+        ));
+    }
     for (name, target) in forwards {
         let (_, program) = programs
             .iter()
@@ -345,8 +366,9 @@ fn emit_unit(
     let (mut source, mut rust, mut cases) = (String::new(), String::new(), String::new());
     // Status 0 means success and 1 carries a bounds error. Other tags identify a block.
     let mut base = 2;
-    let use_native =
-        !object && !crate::split::enabled() && std::env::var_os("GPUIR_NATIVE").is_some();
+    let use_native = !object
+        && (!crate::split::enabled() || crate::split::native())
+        && std::env::var_os("GPUIR_NATIVE").is_some();
     let mut plans = BTreeMap::new();
     if use_native {
         for (g, rust, pair) in &graphs {
@@ -376,7 +398,7 @@ fn emit_unit(
             native.push((graph.name.clone(), plan.to_vec()));
             continue;
         }
-        if crate::scalar::required() {
+        if crate::scalar::required() || crate::split::native() {
             return Err(format!(
                 "{}: direct CUDA generation unavailable, no fallback permitted",
                 graph.name

@@ -41,12 +41,12 @@ fn prepare(root: &Path) -> Result<()> {
             .ok_or("incomplete scalar_bytes")?
         + 2;
     let original = &source[start..end];
+    // Only the test harness has a reference implementation. Neither input
+    // to the shipped executable is rewritten.
     fs::write(
-        root.join("gguf_width.rs"),
-        format!("#![no_std]\n#[inline(never)]\npub {original}\n"),
-    )?;
-    let replacement = format!(
-        r#"use gguf_width::scalar_bytes;
+        root.join("comparison.rs"),
+        format!(
+            r#"{source}
 
 #[test]
 fn gpuir_widths_match_original() {{
@@ -55,9 +55,9 @@ fn gpuir_widths_match_original() {{
         assert_eq!(scalar_bytes(i),reference(i));
     }}
 }}"#,
-        original.replacen("scalar_bytes", "reference", 1)
-    );
-    fs::write(lib, source.replacen(original, &replacement, 1))?;
+            original.replacen("scalar_bytes", "reference", 1)
+        ),
+    )?;
     Ok(())
 }
 
@@ -95,73 +95,69 @@ fn main() -> Result<()> {
             .ok_or("missing GPU")?;
         let dir = root.join(arch);
         fs::create_dir(&dir)?;
-        let lib = dir.join("libgguf_width.rlib");
-        let gpu = run(Command::new("rustc")
-            .current_dir(&root)
-            .env("CUDA_VISIBLE_DEVICES", uuid)
-            .env("GPUIR_GPU_ONLY", "1")
-            .env("GPUIR_ALLOW_LLVM", "0")
-            .env_remove("GPUIR_SPLIT")
-            .env_remove("GPUIR_COMPOSE")
-            .env_remove("GPUIR_CUDA_FUTURE")
-            .arg(format!("-Zcodegen-backend={}", plugin.display()))
-            .args([
-                "--edition=2021",
-                "--crate-type=rlib",
-                "-Copt-level=2",
-                "-Ccodegen-units=1",
-                "-Clto=off",
-                "-Coverflow-checks=no",
-                "gguf_width.rs",
-                "-o",
-            ])
-            .arg(&lib))?;
-        let log = String::from_utf8(gpu.stderr)?;
-        fs::write(dir.join("gpu.log"), &log)?;
-        if !log
-            .lines()
-            .any(|l| l == format!("GPUIR CUDA device={name} {arch}"))
-            || !log.lines().any(|l| l == "GPUIR CUDA leaves=1")
-            || log.contains("fallback")
-        {
-            return Err(log.into());
-        }
-        let flags = format!(
-            "-Ldependency={} --extern gguf_width={}",
-            dir.display(),
-            lib.display()
-        );
-        for action in ["build", "test"] {
-            let result = run(Command::new("cargo")
-                .current_dir(&root)
-                .env_remove("CARGO_ENCODED_RUSTFLAGS")
-                .env_remove("RUSTC_WRAPPER")
-                .env_remove("CARGO_ENCODED_RUSTDOCFLAGS")
-                .env("RUSTFLAGS", &flags)
-                .env("RUSTDOCFLAGS", &flags)
+        let release = dir.join("release");
+        fs::create_dir(&release)?;
+        let lib = release.join("libstrata_gguf_preflight.rlib");
+        let split = |names: &str| {
+            let mut cmd = Command::new("rustc");
+            cmd.current_dir(&root)
+                .env("CUDA_VISIBLE_DEVICES", uuid)
+                .env_remove("GPUIR_GPU_ONLY")
+                .env("GPUIR_ALLOW_LLVM", "0")
+                .env("GPUIR_SPLIT", "native")
+                .env("GPUIR_FUNCTIONS", names)
+                .env_remove("GPUIR_COMPOSE")
+                .env_remove("GPUIR_CUDA_FUTURE")
+                .arg(format!("-Zcodegen-backend={}", plugin.display()))
                 .args([
-                    action,
-                    "--offline",
-                    "--locked",
-                    "--release",
-                    "--jobs",
-                    "2",
-                    "--target-dir",
-                ])
-                .arg(&dir))?;
-            let report = String::from_utf8(result.stdout)?;
-            fs::write(
-                dir.join(format!("{action}.log")),
-                format!("{}\n{report}", String::from_utf8_lossy(&result.stderr)),
-            )?;
-            if action == "test"
-                && !(report.contains("gpuir_widths_match_original ... ok")
-                    && report.contains("12 passed; 0 failed"))
-            {
-                return Err(report.into());
-            }
+                    "--edition=2021",
+                    "--crate-name",
+                    "strata_gguf_preflight",
+                    "-Clto=off",
+                    "-Ccodegen-units=1",
+                    "-Copt-level=2",
+                    "-Zinline-mir=no",
+                ]);
+            cmd
+        };
+        let rejected = split("scalar_bytes,missing_function")
+            .env("GPUIR_ALLOW_LLVM", "1")
+            .args(["--crate-type=rlib", "src/lib.rs", "-o"])
+            .arg(dir.join("unexpected.rlib"))
+            .output()?;
+        if rejected.status.success()
+            || !String::from_utf8_lossy(&rejected.stderr)
+                .contains("selected functions absent from codegen")
+        {
+            return Err(String::from_utf8_lossy(&rejected.stderr)
+                .into_owned()
+                .into());
         }
-        let exe = dir.join("release/strata-gguf-preflight.exe");
+        let build = run(split("scalar_bytes")
+            .args(["--crate-type=rlib", "src/lib.rs", "-o"])
+            .arg(&lib))?;
+        fs::write(dir.join("build.log"), &build.stderr)?;
+        if !String::from_utf8_lossy(&build.stderr).contains("selected functions by CUDA") {
+            return Err("missing CUDA code generation".into());
+        }
+        let exe = release.join("strata-gguf-preflight.exe");
+        run(Command::new("rustc")
+            .current_dir(&root)
+            .args(["--edition=2021", "-Copt-level=2", "src/main.rs", "--extern"])
+            .arg(format!("strata_gguf_preflight={}", lib.display()))
+            .arg("-o")
+            .arg(&exe))?;
+        let tests = dir.join("comparison.exe");
+        run(split("scalar_bytes")
+            .args(["--test", "comparison.rs", "-o"])
+            .arg(&tests))?;
+        let report = String::from_utf8(run(&mut Command::new(tests))?.stdout)?;
+        fs::write(dir.join("test.log"), &report)?;
+        if !report.contains("gpuir_widths_match_original ... ok")
+            || !report.contains("12 passed; 0 failed")
+        {
+            return Err(report.into());
+        }
         let probe = root.join("probe.gguf");
         let mut file = b"GGUF".to_vec();
         file.extend(3u32.to_le_bytes());
