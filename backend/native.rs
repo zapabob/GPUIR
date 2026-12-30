@@ -434,17 +434,18 @@ pub fn compile(
                 .and_then(|s| s.strip_prefix(&[0]))
                 .ok_or_else(invalid)?;
         }
-        let calls = program[0] == 6
-            && program[5..]
-                .as_chunks::<8>()
-                .0
-                .iter()
-                .any(|op| matches!(op[0], 38 | 40..=45));
-        if calls && !code.starts_with(&[0x48, 0x83, 0xec, 120]) {
+        let framed = program[0] == 8
+            || program[0] == 6
+                && program[5..]
+                    .as_chunks::<8>()
+                    .0
+                    .iter()
+                    .any(|op| matches!(op[0], 38 | 40..=45));
+        if framed && !code.starts_with(&[0x48, 0x83, 0xec, 120]) {
             return Err(Error::other("missing Win64 prologue"));
         }
         let scope = sites.read(&mut data, program, base, code)?;
-        if calls {
+        if framed {
             frames.push((index as u32, len as u32, scope));
         }
     }

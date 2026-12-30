@@ -9,3 +9,5 @@ call build-native.cmd || exit /b 1
 call build-backend.cmd || exit /b 1
 rustc --edition=2021 -Dwarnings bench\dual.rs -o target\dual-test.exe || exit /b 1
 target\dual-test.exe || exit /b 1
+rustc --edition=2021 -Dwarnings tests\native\wide_slots.rs -o target\wide-slots.exe || exit /b 1
+target\wide-slots.exe || exit /b 1

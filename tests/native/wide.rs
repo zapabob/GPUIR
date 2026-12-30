@@ -3,6 +3,27 @@ fn check(a: u128, b: u128) {
     assert_eq!(catch_unwind(|| wide::quotient(a, b)).ok(), a.checked_div(b));
     assert_eq!(catch_unwind(|| wide::residue(a, b)).ok(), a.checked_rem(b));
     let (x, y) = (a as i128, b as i128);
+    let shared = a ^ b;
+    assert_eq!(
+        wide::shared(a, b),
+        a.wrapping_mul(shared).wrapping_add(b >> 17) ^ shared
+    );
+    assert_eq!(
+        wide::negative(x, y),
+        (!x).wrapping_sub(y).wrapping_mul(x >> 63)
+    );
+    assert_eq!(
+        wide::offset(a, b),
+        0x123456789abcdef0fedcba9876543211u128.wrapping_sub(b | (a << 65))
+    );
+    assert_eq!(wide::invert_sum(x, y), x.wrapping_add(y).wrapping_neg());
+    let sum = a.wrapping_add(b);
+    let diff = a.wrapping_sub(b);
+    let mixed = sum.wrapping_mul(diff) ^ ((sum >> 73) | (diff << 55));
+    assert_eq!(
+        wide::branches(a, b),
+        mixed.wrapping_mul(a & !b).wrapping_add(sum ^ diff)
+    );
     assert_eq!(
         catch_unwind(|| wide::signed_quotient(x, y)).ok(),
         x.checked_div(y)

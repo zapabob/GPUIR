@@ -71,3 +71,29 @@ pub fn signed_quotient(value: i128, divisor: i128) -> i128 {
 pub fn signed_residue(value: i128, divisor: i128) -> i128 {
     value % divisor
 }
+#[inline(never)]
+pub fn shared(a: u128, b: u128) -> u128 {
+    let x = a ^ b;
+    let y = a.wrapping_mul(x);
+    y.wrapping_add(b >> 17) ^ x
+}
+#[inline(never)]
+pub fn negative(a: i128, b: i128) -> i128 {
+    (!a).wrapping_sub(b).wrapping_mul(a >> 63)
+}
+#[inline(never)]
+pub fn offset(a: u128, b: u128) -> u128 {
+    0x123456789abcdef0fedcba9876543211u128.wrapping_sub(b | (a << 65))
+}
+#[inline(never)]
+pub fn invert_sum(a: i128, b: i128) -> i128 {
+    a.wrapping_add(b).wrapping_neg()
+}
+#[inline(never)]
+pub fn branches(a: u128, b: u128) -> u128 {
+    let x = a.wrapping_add(b);
+    let y = a.wrapping_sub(b);
+    let z = x.wrapping_mul(y);
+    let w = (x >> 73) | (y << 55);
+    (z ^ w).wrapping_mul(a & !b).wrapping_add(x ^ y)
+}

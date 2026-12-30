@@ -38,6 +38,12 @@ impl Sites {
         let mut scope = Cleanup::default();
         let mut begin = Vec::new();
         let mut count = read_word(data)?;
+        if program[0] == 8 {
+            if count != 0 {
+                return Err(Error::other("unexpected wide sequence fixup"));
+            }
+            return Ok(scope);
+        }
         if count > 48 {
             return Err(Error::other("too many CUDA panic sites"));
         }

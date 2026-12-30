@@ -48,8 +48,8 @@ struct Code {
             const unsigned high[]={0,0x11,0x19,0x21,0x09,0x31};
             emit(0x4c,low[op],0xc0,0x4c,high[op],0xca);
         }
-        byte(0xc3);
     }
+    #include "wide_sequence.cuh"
 
     // Sum a*i + b*step + c for i in 0..n, modulo 2^32.
     __device__ void sum(Plan p) {
@@ -118,7 +118,11 @@ __global__ void generate(const Plan* plans, Code* results, unsigned n,unsigned* 
     if (i>=n) return;
     Code& code=results[i];
     code.size=0;
-    if (plans[i].kind==7) {
+    if (plans[i].kind==8) {
+        Plan p=plans[i];
+        if (!code.wide_sequence(p,stream+p.op)) code.size=0;
+    }
+    else if (plans[i].kind==7) {
         Plan p=plans[i];
         if (p.b==1) {
             const unsigned* k=stream+p.op;
@@ -126,7 +130,7 @@ __global__ void generate(const Plan* plans, Code* results, unsigned n,unsigned* 
             code.emit(0x49,0xb9);code.imm(k[2]);code.imm(k[3]);
         }
         if (p.a>=10) code.wide_div(p.a>=12,p.a&1);
-        else code.wide(p.a);
+        else {code.wide(p.a);code.byte(0xc3);}
     }
     else if (plans[i].kind==6) {
         auto instructions=stream+plans[i].op;
@@ -176,7 +180,22 @@ int main() {
     std::vector<Code> output(n);
     std::vector<unsigned> words;
     for (auto& p:input) {
-        if (fread(&p,sizeof(Plan),1,stdin)!=1 || p.kind<1 || p.kind>7) return 1;
+        if (fread(&p,sizeof(Plan),1,stdin)!=1 || p.kind<1 || p.kind>8) return 1;
+        if (p.kind==8) {
+            if (!extended || !p.a || p.a>48 || !p.b || p.b>2) return 1;
+            p.op=static_cast<unsigned>(words.size());
+            words.resize(p.op+12*p.a);
+            unsigned* s=words.data()+p.op;
+            if (fread(s,12*sizeof(unsigned),p.a,stdin)!=p.a) return 1;
+            Live defined=p.b==1 ? 2 : 6;
+            for (unsigned j=0;j<p.a;++j,s+=12) {
+                if (!s[0] || s[0]>9 || s[1]>=64 || (j+1==p.a && s[1]!=0)) return 1;
+                for (unsigned k=2;k<4;k++)
+                    if (s[k]!=255 && (s[k]>=64 || !(defined&(1ULL<<s[k])))) return 1;
+                defined|=1ULL<<s[1];
+            }
+            continue;
+        }
         if (p.kind==7) {
             if (!extended || p.a<1 || p.a>13 || p.b<1 || p.b>2 || (p.a>=10 && p.b!=2)) return 1;
             p.op=static_cast<unsigned>(words.size());

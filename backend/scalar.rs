@@ -222,7 +222,6 @@ fn wide_division(body: &Body<'_>) -> Option<Vec<u32>> {
 }
 
 // Rust on the pinned Win64 target passes each 128-bit integer in two GPRs.
-// Only match a single, side-effect-free operation with the original operand order.
 pub fn wide_integer(body: &Body<'_>) -> Option<Vec<u32>> {
     let t = body.return_ty();
     if !matches!(
@@ -240,6 +239,74 @@ pub fn wide_integer(body: &Body<'_>) -> Option<Vec<u32>> {
     if !matches!(bb.terminator.kind, TerminatorKind::Return) {
         return None;
     }
+    wide_leaf(body, bb).or_else(|| wide_sequence(body, bb))
+}
+
+fn wide_op(op: BinOp, signed: bool) -> Option<u32> {
+    Some(match op {
+        BinOp::Add | BinOp::AddUnchecked => 1,
+        BinOp::Sub | BinOp::SubUnchecked => 2,
+        BinOp::BitAnd => 3,
+        BinOp::BitOr => 4,
+        BinOp::BitXor => 5,
+        BinOp::Mul | BinOp::MulUnchecked => 6,
+        BinOp::Shl | BinOp::ShlUnchecked => 7,
+        BinOp::Shr | BinOp::ShrUnchecked if signed => 9,
+        BinOp::Shr | BinOp::ShrUnchecked => 8,
+        _ => return None,
+    })
+}
+
+fn wide_source(x: &Operand<'_>) -> Option<(u32, u128)> {
+    match x {
+        Operand::Constant(c) => Some((255, c.const_.try_to_scalar_int()?.to_bits_unchecked())),
+        _ => Some((operand(x)?.0, 0)),
+    }
+}
+
+// Keep MIR locals virtual. The CUDA thread computes live ranges and allocates
+// pairs of machine words after the whole expression is available.
+fn wide_sequence(body: &Body<'_>, bb: &BasicBlockData<'_>) -> Option<Vec<u32>> {
+    let t = body.return_ty();
+    if body.local_decls.len() > 64 || body.local_decls.iter().any(|d| d.ty != t) {
+        return None;
+    }
+    let signed = matches!(t.kind(), ty::Int(_));
+    let mut plan = vec![8, 0, body.arg_count as u32, 0, 0];
+    for stmt in &bb.statements {
+        let a = match &stmt.kind {
+            StatementKind::StorageLive(_)
+            | StatementKind::StorageDead(_)
+            | StatementKind::StorageAlloc(_) => continue,
+            StatementKind::Assign(a) => a,
+            _ => return None,
+        };
+        let dst = slot(a.0)?;
+        let (op, (left, x), (right, y)) = match &a.1 {
+            Rvalue::BinaryOp(op, args) => (
+                wide_op(*op, signed)?,
+                wide_source(&args.0)?,
+                wide_source(&args.1)?,
+            ),
+            Rvalue::UnaryOp(UnOp::Not, v) => (5, wide_source(v)?, (255, u128::MAX)),
+            Rvalue::UnaryOp(UnOp::Neg, v) => (2, (255, 0), wide_source(v)?),
+            Rvalue::Use(v, _) => (1, wide_source(v)?, (255, 0)),
+            _ => return None,
+        };
+        if plan[1] >= 48 {
+            return None;
+        }
+        plan.extend([op, dst, left, right]);
+        for value in [x, y] {
+            plan.extend((0..4).map(|i| (value >> (32 * i)) as u32));
+        }
+        plan[1] += 1;
+    }
+    (plan[1] > 0 && plan[plan.len() - 11] == 0).then_some(plan)
+}
+
+fn wide_leaf(body: &Body<'_>, bb: &BasicBlockData<'_>) -> Option<Vec<u32>> {
+    let t = body.return_ty();
     let mut stmts = bb.statements.iter().filter(|s| {
         !matches!(
             s.kind,
@@ -263,18 +330,7 @@ pub fn wide_integer(body: &Body<'_>) -> Option<Vec<u32>> {
     if slot(*dst)? != 0 || operand(&args.0)?.0 != 1 {
         return None;
     }
-    let kind = match op {
-        BinOp::Add | BinOp::AddUnchecked => 1,
-        BinOp::Sub | BinOp::SubUnchecked => 2,
-        BinOp::BitAnd => 3,
-        BinOp::BitOr => 4,
-        BinOp::BitXor => 5,
-        BinOp::Mul | BinOp::MulUnchecked => 6,
-        BinOp::Shl | BinOp::ShlUnchecked => 7,
-        BinOp::Shr | BinOp::ShrUnchecked if matches!(t.kind(), ty::Int(_)) => 9,
-        BinOp::Shr | BinOp::ShrUnchecked => 8,
-        _ => return None,
-    };
+    let kind = wide_op(*op, matches!(t.kind(), ty::Int(_)))?;
     let mut source = 2;
     if body.arg_count == 2 {
         let rhs = body.local_decls[Local::from_usize(2)].ty;
