@@ -212,3 +212,66 @@ pub fn result_try(x: Result<u64, i64>, y: Result<u64, i64>, z: u64) -> Result<u6
 pub fn optional_try(x: Option<u64>, y: Option<u64>, z: Option<u64>) -> Option<u64> {
     Some(x?.wrapping_add(y?).wrapping_add(z?))
 }
+#[inline(never)]
+pub fn try_widen(x: Result<u32, i32>, y: Result<u32, i32>) -> Result<u64, i64> {
+    Ok(u64::from(x?).wrapping_add(u64::from(y?)))
+}
+#[inline(never)]
+pub fn try32(x: Result<i32, u32>, y: Result<i32, u32>) -> Result<i32, u32> {
+    Ok(x?.wrapping_sub(y?))
+}
+#[inline(never)]
+pub fn opt32(x: Option<i32>, y: Option<i32>) -> Option<i32> {
+    Some(x?.wrapping_add(y?))
+}
+#[inline(never)]
+pub fn mixed(x: Result<u64, u32>, y: u64) -> Result<u64, u32> {
+    Ok(x?.wrapping_add(y))
+}
+#[inline(never)]
+pub fn reversed(x: Result<u32, i64>, y: u32) -> Result<u32, i64> {
+    Ok(x?.wrapping_sub(y))
+}
+#[inline(never)]
+pub fn widen_mixed(x: Result<u64, i32>) -> Result<u64, i64> {
+    Ok(x?)
+}
+#[inline(never)]
+pub fn select_mixed(x: Result<u32, i64>, y: Result<u32, i64>, choose_x: bool) -> Result<u32, i64> {
+    if choose_x {
+        x
+    } else {
+        y
+    }
+}
+#[inline(never)]
+pub fn combined(x: Result<u64, i32>, y: Result<u32, i32>) -> Result<u64, i32> {
+    Ok(x?.wrapping_add(u64::from(y?)))
+}
+#[inline(never)]
+pub fn stack_mixed(
+    a: Result<u32, i32>,
+    b: Result<u32, i32>,
+    state: u64,
+    w: Result<u64, i32>,
+) -> Result<u64, i32> {
+    let bits = a? ^ b?;
+    Ok(w?.wrapping_add(state).wrapping_add(u64::from(bits)))
+}
+#[inline(never)]
+pub fn const_mixed(i: u32) -> Result<u64, i32> {
+    match i {
+        0 => Ok(u64::MAX),
+        1 => Err(i32::MIN),
+        2 => Err(i32::MAX),
+        _ => Ok(0),
+    }
+}
+#[inline(never)]
+pub fn const32(i: u32) -> Option<i32> {
+    match i {
+        0 => Some(i32::MIN),
+        1 => Some(i32::MAX),
+        _ => None,
+    }
+}

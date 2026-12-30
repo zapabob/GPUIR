@@ -205,7 +205,8 @@ pub fn unit(tcx: TyCtxt<'_>) -> Result<crate::bridge::Unit, String> {
                 let modes = std::iter::once(&abi.ret.mode)
                     .chain(abi.args.iter().map(|a| &a.mode))
                     .collect::<Vec<_>>();
-                let plan = crate::aggregate::lower(tcx, body, &modes)
+                let plan = crate::scalar::indirect_results(tcx, body, &targets, &modes)
+                    .or_else(|| crate::aggregate::lower(tcx, body, &modes))
                     .ok_or_else(|| format!("{name}: unsupported aggregate ABI or MIR"))?;
                 programs.push((name, plan));
                 continue;

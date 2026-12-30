@@ -533,17 +533,15 @@ fn wide_leaf(body: &Body<'_>, bb: &BasicBlockData<'_>) -> Option<Vec<u32>> {
     Some(plan)
 }
 
+fn integer_word(t: ty::Ty<'_>) -> bool {
+    t.is_integral() && matches!(flags(t), Some(0 | 0x100 | 0x200 | 0x300))
+}
+
 pub fn tagged_word<'tcx>(tcx: TyCtxt<'tcx>, t: ty::Ty<'tcx>) -> bool {
     let ty::Adt(def, args) = t.kind() else {
         return false;
     };
-    let word = |i| {
-        matches!(
-            args.type_at(i).kind(),
-            ty::Uint(ty::UintTy::U64 | ty::UintTy::Usize)
-                | ty::Int(ty::IntTy::I64 | ty::IntTy::Isize)
-        )
-    };
+    let word = |i| integer_word(args.type_at(i));
     (tcx.is_diagnostic_item(rustc_span::sym::Option, def.did()) && word(0))
         || (tcx.is_diagnostic_item(rustc_span::sym::Result, def.did()) && word(0) && word(1))
 }
@@ -553,7 +551,7 @@ pub fn tagged_word<'tcx>(tcx: TyCtxt<'tcx>, t: ty::Ty<'tcx>) -> bool {
 fn residual<'tcx>(tcx: TyCtxt<'tcx>, t: ty::Ty<'tcx>) -> bool {
     matches!(t.kind(),ty::Adt(def,args)
         if tcx.is_diagnostic_item(rustc_span::sym::Result,def.did())
-        && args.type_at(0).is_never() && matches!(flags(args.type_at(1)), Some(0x100 | 0x300)))
+        && args.type_at(0).is_never() && integer_word(args.type_at(1)))
 }
 
 // Folded enum constants may leave the payload of None uninitialised.
@@ -574,7 +572,66 @@ fn tagged_constant<'tcx>(tcx: TyCtxt<'tcx>, c: &ConstOperand<'tcx>) -> Option<(u
 }
 
 pub fn lower<'tcx>(tcx: TyCtxt<'tcx>, body: &Body<'tcx>, targets: &[String]) -> Option<Vec<u32>> {
-    translate(tcx, body, 0, targets, false)
+    translate(tcx, body, 0, targets, false, &[None; 5])
+}
+
+// Field descriptors omit the argument number until the ABI slots are assigned.
+// Layout is tag, Ok payload, Err payload. Padding is never copied.
+type Indirect = [Option<[u32; 3]>; 5];
+
+pub fn indirect_results<'tcx>(
+    tcx: TyCtxt<'tcx>,
+    body: &Body<'tcx>,
+    targets: &[String],
+    modes: &[&rustc_target::callconv::PassMode],
+) -> Option<Vec<u32>> {
+    use rustc_abi::{TagEncoding, Variants};
+    use rustc_target::callconv::PassMode;
+    let mut fields: Indirect = [None; 5];
+    if modes.len() != body.arg_count + 1 || modes.len() > fields.len() {
+        return None;
+    }
+    let env = ty::TypingEnv::fully_monomorphized();
+    let cx = ty::layout::LayoutCx::new(tcx, env);
+    for (i, mode) in modes.iter().enumerate() {
+        let t = body.local_decls[Local::from_usize(i)].ty;
+        match mode {
+            PassMode::Direct(_) if integer_word(t) || t.is_bool() => continue,
+            PassMode::Pair(..) if tagged_word(tcx, t) => continue,
+            PassMode::Indirect { .. } if tagged_word(tcx, t) => {}
+            _ => return None,
+        }
+        let ty::Adt(def, args) = t.kind() else {
+            return None;
+        };
+        if !tcx.is_diagnostic_item(rustc_span::sym::Result, def.did()) {
+            return None;
+        }
+        let l = tcx.layout_of(env.as_query_input(t)).ok()?;
+        let Variants::Multiple {
+            tag,
+            tag_field,
+            tag_encoding: TagEncoding::Direct,
+            variants,
+        } = &l.variants
+        else {
+            return None;
+        };
+        if variants.len() != 2 || tag.size(&tcx).bytes() != 4 || l.size.bytes() != 16 {
+            return None;
+        }
+        let mut slots = [0x80000000u32; 3];
+        slots[0] |= 16 | (l.fields.offset(tag_field.index()).bytes() as u32) << 8;
+        for (v, _) in variants.iter_enumerated() {
+            let offset = l.for_variant(&cx, v).fields.offset(0).bytes();
+            slots[v.index() + 1] |= memory_width(args.type_at(v.index()))? | (offset as u32) << 8;
+        }
+        fields[i] = Some(slots);
+    }
+    if !fields.iter().any(Option::is_some) {
+        return None;
+    }
+    translate(tcx, body, 0, targets, false, &fields)
 }
 pub fn destructor<'tcx>(
     tcx: TyCtxt<'tcx>,
@@ -595,7 +652,7 @@ pub fn destructor<'tcx>(
         return None;
     };
     crate::cleanup::method(tcx, record)?;
-    translate(tcx, body, 0, targets, true)
+    translate(tcx, body, 0, targets, true, &[None; 5])
 }
 fn translate<'tcx>(
     tcx: TyCtxt<'tcx>,
@@ -603,6 +660,7 @@ fn translate<'tcx>(
     depth: u8,
     targets: &[String],
     dropping: bool,
+    indirect: &Indirect,
 ) -> Option<Vec<u32>> {
     if depth > 3 {
         return None;
@@ -629,8 +687,28 @@ fn translate<'tcx>(
     } else {
         None
     };
+    let sret = if indirect[0].is_some() {
+        if locals >= 60 {
+            return None;
+        }
+        let saved = locals;
+        locals += 1;
+        Some(saved)
+    } else {
+        None
+    };
     let mut overflow = [None; 63];
     let mut flow = [None; 64];
+    // After inlining Try::branch the selected path often consumes the payload
+    // directly. Keep a tag write only if a discriminant read survives.
+    let mut read_tag = [false; 64];
+    for stmt in body.basic_blocks.iter().flat_map(|bb| &bb.statements) {
+        if let StatementKind::Assign(a) = &stmt.kind {
+            if let Rvalue::Discriminant(p) = &a.1 {
+                read_tag[p.local.index()] = true;
+            }
+        }
+    }
     let mut guards = Vec::new();
     let mut aliases = [false; 64];
     for (i, decl) in body.local_decls.iter().enumerate() {
@@ -649,7 +727,7 @@ fn translate<'tcx>(
             {
                 let br = args.type_at(0);
                 if locals >= 60
-                    || !matches!(flags(args.type_at(1)), Some(0x100 | 0x300))
+                    || !integer_word(args.type_at(1))
                     || !(residual(tcx, br)
                         || matches!(br.kind(),ty::Adt(d,a)
                     if tcx.is_diagnostic_item(rustc_span::sym::Option,d.did()) && a.type_at(0).is_never()))
@@ -792,6 +870,7 @@ fn translate<'tcx>(
     };
     let mut params = 0u32;
     let mut incoming = Vec::new();
+    incoming.extend(sret);
     for i in 1..=body.arg_count {
         if incoming.len() < 4
             && body.local_decls[Local::from_usize(i)]
@@ -801,7 +880,7 @@ fn translate<'tcx>(
             params |= 1 << (8 + incoming.len());
         }
         incoming.push(i as u32);
-        if pair(body, i) || tagged_arg(i) {
+        if pair(body, i) || (tagged_arg(i) && indirect[i].is_none()) {
             incoming.push(64 - i as u32);
         }
     }
@@ -823,14 +902,34 @@ fn translate<'tcx>(
     // Consume each incoming slot before overwriting it with a later argument.
     for (i, dst) in incoming.into_iter().enumerate() {
         let src = i as u32 + 1;
-        if src > 4 {
+        if src > 8 {
+            return None;
+        }
+        if let Some([tag, ok, err]) = indirect.get(dst as usize).copied().flatten() {
+            // Read only the active arm before replacing its pointer with the tag.
+            let src = if src > 4 {
+                emit(37, dst, (255, src as u64), zero);
+                dst
+            } else {
+                src
+            };
+            let payload = 64 - dst;
+            emit(21, next_label, (tag | src, 0), (255, 1));
+            emit(257, payload, (ok | src, 0), zero);
+            emit(20, next_label + 1, zero, zero);
+            emit(0, next_label, zero, zero);
+            emit(257, payload, (err | src, 0), zero);
+            emit(0, next_label + 1, zero, zero);
+            next_label += 2;
+            emit(1, dst, (tag | src, 0), zero);
+        } else if src > 4 {
             emit(37, dst, (255, src as u64), zero);
         } else if src != dst {
             emit(257, dst, (src, 0), zero);
         }
     }
     for a in body.args_iter() {
-        if body.local_decls[a].ty.is_bool() {
+        if body.local_decls[a].ty.is_bool() || tagged_arg(a.index()) {
             emit(5, a.index() as u32, (a.index() as u32, 0), (255, 1));
         }
     }
@@ -964,7 +1063,9 @@ fn translate<'tcx>(
                     return None;
                 };
                 emit(257, pair.0.local.index() as u32, value(x)?, zero);
-                emit(257, tag, (255, v.index() as u64), zero);
+                if read_tag[pair.0.local.index()] {
+                    emit(257, tag, (255, v.index() as u64), zero);
+                }
                 continue;
             }
             let d = place(pair.0)?;
@@ -1302,7 +1403,7 @@ fn translate<'tcx>(
                         continue;
                     }
                 }
-                let sub = translate(tcx, &callee, depth + 1, targets, false)?;
+                let sub = translate(tcx, &callee, depth + 1, targets, false, &[None; 5])?;
                 let base = locals;
                 let remap = |id: u32| {
                     if id == 255 {
@@ -1424,7 +1525,20 @@ fn translate<'tcx>(
             TerminatorKind::Goto { target, .. } => emit(20, target.index() as u32, zero, zero),
             TerminatorKind::Return => {
                 if let Some(tag) = return_tag {
-                    emit(49, 0, (tag, 0), (0, 0));
+                    if let Some([field, ok, err]) = indirect[0] {
+                        // Restore the hidden pointer after the last use of argument one.
+                        emit(257, 1, (sret?, 0), zero);
+                        emit(1, field | 1, (tag, 0), zero);
+                        emit(21, next_label, (tag, 0), (255, 1));
+                        emit(257, ok | 1, (0, 0), zero);
+                        emit(22, 0, (1, 0), zero);
+                        emit(0, next_label, zero, zero);
+                        emit(257, err | 1, (0, 0), zero);
+                        emit(22, 0, (1, 0), zero);
+                        next_label += 1;
+                    } else {
+                        emit(49, 0, (tag, 0), (0, 0));
+                    }
                 } else {
                     emit(22 | flags(body.return_ty())?, 0, (0, 0), zero)
                 }
@@ -1454,7 +1568,7 @@ fn translate<'tcx>(
     }
     words[3] = next_label;
     words[1] = ((words.len() - 5) / 8) as u32;
-    (words[1] <= 96).then_some(words)
+    (words[1] <= 96 && next_label <= 32).then_some(words)
 }
 
 pub(crate) fn binary(op: BinOp, m: u32) -> Option<u32> {

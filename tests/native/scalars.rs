@@ -18,7 +18,72 @@ fn main() {
         };
         assert_eq!(scalars::optional_constant(i), expected);
         let valid = i & 1 == 0;
+        let a = if valid { Ok(x as u32) } else { Err(x as i32) };
+        let b = if i & 2 == 0 {
+            Ok(y as u32)
+        } else {
+            Err(y as i32)
+        };
+        let signed = |r: Result<u32, i32>| r.map(|n| n as i32).map_err(|e| e as u32);
+        assert_eq!(
+            scalars::try_widen(a, b),
+            a.and_then(|m| b.map(|n| m as u64 + n as u64))
+                .map_err(i64::from)
+        );
+        assert_eq!(
+            scalars::try32(signed(a), signed(b)),
+            signed(a).and_then(|m| signed(b).map(|n| m.wrapping_sub(n)))
+        );
+        assert_eq!(
+            scalars::opt32(signed(a).ok(), signed(b).ok()),
+            signed(a)
+                .ok()
+                .zip(signed(b).ok())
+                .map(|(m, n)| m.wrapping_add(n))
+        );
+        let wide = a.map(|_| x);
+        let narrow = a.map_err(|_| x as i64);
+        let other = b.map_err(|_| y as i64);
+        assert_eq!(
+            scalars::mixed(wide.map_err(|e| e as u32), y),
+            wide.map(|n| n.wrapping_add(y)).map_err(|e| e as u32)
+        );
+        assert_eq!(
+            scalars::reversed(narrow, y as u32),
+            narrow.map(|n| n.wrapping_sub(y as u32))
+        );
+        assert_eq!(scalars::widen_mixed(wide), wide.map_err(i64::from));
+        assert_eq!(
+            scalars::select_mixed(narrow, other, i & 4 == 0),
+            if i & 4 == 0 { narrow } else { other }
+        );
+        assert_eq!(
+            scalars::combined(wide, b),
+            wide.and_then(|m| b.map(|n| m.wrapping_add(n as u64)))
+        );
         let result = if valid { Ok(x) } else { Err(y as i64) };
+        assert_eq!(
+            scalars::stack_mixed(a, b, state, wide),
+            a.and_then(|m| b
+                .and_then(|n| wide.map(|w| w.wrapping_add(state).wrapping_add((m ^ n) as u64))))
+        );
+        assert_eq!(
+            scalars::const_mixed(i),
+            match i {
+                0 => Ok(u64::MAX),
+                1 => Err(i32::MIN),
+                2 => Err(i32::MAX),
+                _ => Ok(0),
+            }
+        );
+        assert_eq!(
+            scalars::const32(i),
+            match i {
+                0 => Some(i32::MIN),
+                1 => Some(i32::MAX),
+                _ => None,
+            }
+        );
         assert_eq!(
             scalars::word_result(x, y as i64, valid),
             result

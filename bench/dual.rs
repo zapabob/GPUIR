@@ -20,7 +20,7 @@ fn check(dir: &Path, uuid: &str, name: &str, arch: &str) -> Result<()> {
     for (case, test, count) in [
         ("kernels", "backend", 5),
         ("recurrences", "recurrences", 5),
-        ("scalars", "scalars", 29),
+        ("scalars", "scalars", 40),
         ("records", "records", 5),
         ("layout", "layout", 3),
         ("features", "features", 12),

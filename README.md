@@ -126,9 +126,11 @@ The test checks all 65,534 synthetic relocation records at the supported limit. 
 
 ## Build the Strata GGUF helper (development version)
 
-The development back end accepts `Option<T>` and `Result<T, E>` as arguments and return values when each payload is a 64-bit integer (`u64`, `i64`, `usize` or `isize`) and the pinned Rust ABI passes the enum as a pair. CUDA generates the code for constructors, pattern matching and the inlined `?` paths in the [examples](examples/scalars.rs). The [scalar tests](tests/native/scalars.rs) distinguish `Ok(0)` from `Err(0)`, check which error is returned first and exercise a third optional argument on the stack. Arbitrary error conversions and wider payloads remain outside this path.
+The development back end accepts `Option<T>` and `Result<T, E>` arguments and return values with 32-bit and 64-bit integer payloads. For `Result<u64, i32>` and `Result<u32, i64>`, the pinned compiler passes a pointer. GPUIR uses rustc’s field offsets and reads only the active variant. Equal-width payloads use a register pair or the corresponding stack slots.
 
-The development suite checks 159 distinct functions per card, counting each panic strategy only once. These additions are not in the 0.8.0 archive.
+The [scalar tests](tests/native/scalars.rs) cover pattern matching, propagation of the first error with `?`, signed error widening from `i32` to `i64` and a mixed-width argument in the seventh ABI slot. The [examples](examples/scalars.rs) rely on inlined integer conversions. Arbitrary user-defined error conversions and 128-bit payloads remain outside this path.
+
+The development suite checks 170 distinct functions per card, counting each panic strategy only once. These additions are not in the 0.8.0 archive.
 
 After building the compiler, run the following in Command Prompt. Use an existing NVMe directory without spaces. The [runner](bench/strata.rs) reads the helper's Git tree from [Strata at 4b6a340d7](https://github.com/zapabob/Strata/tree/4b6a340d757d344969846df129b417b51636f44d/terminal/crates/strata-gguf-preflight). Your local clone must contain that tree. The checkout stays untouched.
 
