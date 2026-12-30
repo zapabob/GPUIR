@@ -20,6 +20,7 @@ struct Code {
     template<class... T> __device__ void emit(T... values) { (byte(values), ...); }
     __device__ void imm(unsigned v) { emit(v,v>>8,v>>16,v>>24); }
     #include "scalar.cuh"
+    #include "wide_div.cuh"
 
     // RCX:RDX (low first), R8:R9 -> RAX:RDX. Only the low 128 bits survive.
     __device__ void wide(unsigned op) {
@@ -124,7 +125,8 @@ __global__ void generate(const Plan* plans, Code* results, unsigned n,unsigned* 
             code.emit(0x49,0xb8);code.imm(k[0]);code.imm(k[1]);
             code.emit(0x49,0xb9);code.imm(k[2]);code.imm(k[3]);
         }
-        code.wide(p.a);
+        if (p.a>=10) code.wide_div(p.a>=12,p.a&1);
+        else code.wide(p.a);
     }
     else if (plans[i].kind==6) {
         auto instructions=stream+plans[i].op;
@@ -176,7 +178,7 @@ int main() {
     for (auto& p:input) {
         if (fread(&p,sizeof(Plan),1,stdin)!=1 || p.kind<1 || p.kind>7) return 1;
         if (p.kind==7) {
-            if (!extended || p.a<1 || p.a>9 || p.b<1 || p.b>2) return 1;
+            if (!extended || p.a<1 || p.a>13 || p.b<1 || p.b>2 || (p.a>=10 && p.b!=2)) return 1;
             p.op=static_cast<unsigned>(words.size());
             words.resize(p.op+4);
             if (fread(words.data()+p.op,sizeof(unsigned),4,stdin)!=4) return 1;

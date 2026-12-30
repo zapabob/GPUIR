@@ -125,6 +125,102 @@ fn index(p: Place<'_>, body: &Body<'_>) -> Option<u32> {
     }
 }
 
+// Accept only the compiler's checked division graph. In particular, never
+// discard an unrelated assertion or an unwind cleanup on the way to the result.
+fn wide_division(body: &Body<'_>) -> Option<Vec<u32>> {
+    let signed = matches!(body.return_ty().kind(), ty::Int(_));
+    let last = if signed { 2 } else { 1 };
+    if body.arg_count != 2
+        || body.local_decls[Local::from_usize(2)].ty != body.return_ty()
+        || body.basic_blocks.len() != last + 1
+    {
+        return None;
+    }
+    let end = &body.basic_blocks[BasicBlock::from_usize(last)];
+    let [result] = end.statements.as_slice() else {
+        return None;
+    };
+    let StatementKind::Assign(a) = &result.kind else {
+        return None;
+    };
+    let (dst, Rvalue::BinaryOp(op, args)) = &**a else {
+        return None;
+    };
+    if !matches!(end.terminator.kind, TerminatorKind::Return)
+        || slot(*dst)? != 0
+        || operand(&args.0)?.0 != 1
+        || operand(&args.1)?.0 != 2
+        || !matches!(op, BinOp::Div | BinOp::Rem)
+    {
+        return None;
+    }
+    let rem = *op == BinOp::Rem;
+    let mut plan = vec![7, 10 + 2 * signed as u32 + rem as u32, 2, 0, 0, 0, 0, 0, 0];
+    for i in 0..last {
+        let bb = &body.basic_blocks[BasicBlock::from_usize(i)];
+        let TerminatorKind::Assert {
+            cond,
+            expected: false,
+            msg,
+            target,
+            unwind: UnwindAction::Continue | UnwindAction::Unreachable,
+            ..
+        } = &bb.terminator.kind
+        else {
+            return None;
+        };
+        if target.index() != i + 1 {
+            return None;
+        }
+        match (i, &**msg) {
+            (0, AssertKind::DivisionByZero(x)) if !rem && operand(x)?.0 == 1 => {}
+            (0, AssertKind::RemainderByZero(x)) if rem && operand(x)?.0 == 1 => {}
+            (1, AssertKind::Overflow(k, x, y))
+                if k == op && operand(x)?.0 == 1 && operand(y)?.0 == 2 => {}
+            _ => return None,
+        }
+        let eq = |stmt: &Statement<'_>, arg, value| {
+            let StatementKind::Assign(a) = &stmt.kind else {
+                return None;
+            };
+            let (dst, Rvalue::BinaryOp(BinOp::Eq, pair)) = &**a else {
+                return None;
+            };
+            let Operand::Constant(c) = &pair.1 else {
+                return None;
+            };
+            let d = slot(*dst)?;
+            (d > 2
+                && operand(&pair.0)?.0 == arg
+                && c.const_.try_to_scalar_int()?.to_bits_unchecked() == value)
+                .then_some(d)
+        };
+        let guard = match (i, bb.statements.as_slice()) {
+            (0, [s]) => eq(s, 2, 0)?,
+            (1, [s, t, u]) => {
+                let StatementKind::Assign(a) = &u.kind else {
+                    return None;
+                };
+                let (dst, Rvalue::BinaryOp(BinOp::BitAnd, pair)) = &**a else {
+                    return None;
+                };
+                if operand(&pair.0)?.0 != eq(s, 2, u128::MAX)?
+                    || operand(&pair.1)?.0 != eq(t, 1, 1u128 << 127)?
+                {
+                    return None;
+                }
+                slot(*dst)?
+            }
+            _ => return None,
+        };
+        if operand(cond)?.0 != guard {
+            return None;
+        }
+        plan[5 + i] = bb.terminator.source_info.span.source_callsite().lo().0;
+    }
+    Some(plan)
+}
+
 // Rust on the pinned Win64 target passes each 128-bit integer in two GPRs.
 // Only match a single, side-effect-free operation with the original operand order.
 pub fn wide_integer(body: &Body<'_>) -> Option<Vec<u32>> {
@@ -134,9 +230,11 @@ pub fn wide_integer(body: &Body<'_>) -> Option<Vec<u32>> {
         ty::Uint(ty::UintTy::U128) | ty::Int(ty::IntTy::I128)
     ) || !matches!(body.arg_count, 1 | 2)
         || body.local_decls[Local::from_usize(1)].ty != t
-        || body.basic_blocks.len() != 1
     {
         return None;
+    }
+    if body.basic_blocks.len() != 1 {
+        return wide_division(body);
     }
     let bb = &body.basic_blocks[START_BLOCK];
     if !matches!(bb.terminator.kind, TerminatorKind::Return) {

@@ -55,3 +55,19 @@ pub fn arithmetic(a: i128, b: u32) -> i128 {
 pub fn high(a: u128) -> u128 {
     a >> 64
 }
+#[inline(never)]
+pub fn quotient(value: u128, divisor: u128) -> u128 {
+    value / divisor
+}
+#[inline(never)]
+pub fn residue(value: u128, divisor: u128) -> u128 {
+    value % divisor
+}
+#[inline(never)]
+pub fn signed_quotient(value: i128, divisor: i128) -> i128 {
+    value / divisor
+}
+#[inline(never)]
+pub fn signed_residue(value: i128, divisor: i128) -> i128 {
+    value % divisor
+}

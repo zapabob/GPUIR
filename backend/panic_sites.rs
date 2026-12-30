@@ -41,6 +41,26 @@ impl Sites {
         if count > 48 {
             return Err(Error::other("too many CUDA panic sites"));
         }
+        if program[0] == 7 && (10..=13).contains(&program[1]) {
+            let expected = if program[1] >= 12 { 2 } else { 1 };
+            if count != expected {
+                return Err(Error::other("missing wide division panic"));
+            }
+            let mut previous = 0;
+            for (i, &pos) in program[5..5 + expected as usize].iter().enumerate() {
+                let off = read_word(data)? as usize;
+                if off < previous + 8
+                    || code.get(off - 8..off + 4)
+                        != Some(&[0x48, 0x8d, 0x0d, 0, 0, 0, 0, 0xe9, 0, 0, 0, 0])
+                {
+                    return Err(Error::other("invalid wide panic fixup"));
+                }
+                previous = off + 4;
+                let kind = [26, 43][i] + (program[1] & 1);
+                self.locations.push((base + off as u32, kind, pos));
+            }
+            return Ok(scope);
+        }
         for pair in program[5..].as_chunks::<8>().0.windows(2) {
             let op = pair[1][0];
             if matches!(op, 44 | 45) {
