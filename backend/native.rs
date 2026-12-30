@@ -364,6 +364,7 @@ pub fn compile(
     let mut text = Vec::new();
     let mut symbols = Vec::new();
     let mut strings = vec![0u8; 4];
+    let mut frames = Vec::new();
     let mut sites = crate::panic_sites::Sites::default();
     for (name, program) in batch {
         let mut size = [0; 4];
@@ -385,6 +386,18 @@ pub fn compile(
         symbols.extend((text.len() as u32).to_le_bytes());
         symbols.extend([1, 0, 0x20, 0, 2, 0]);
         let base = text.len() as u32;
+        let calls = program[0] == 6
+            && program[5..]
+                .as_chunks::<8>()
+                .0
+                .iter()
+                .any(|op| matches!(op[0], 38 | 40));
+        if calls {
+            if !data[..len].starts_with(&[0x48, 0x83, 0xec, 104]) {
+                return Err(Error::other("missing Win64 prologue"));
+            }
+            frames.push(((symbols.len() / 18 - 1) as u32, len as u32));
+        }
         text.extend_from_slice(&data[..len]);
         text.resize(text.len().next_multiple_of(16), 0xcc);
         data = &data[len..];
@@ -403,24 +416,71 @@ pub fn compile(
     sites.finish(tcx, &mut text, &mut strings, batch.len() as u32)?;
     symbols.extend(sites.symbols);
     let reloc = sites.relocations;
-    let mut header = [0u8; 64];
-    header[..4].copy_from_slice(&[0x64, 0x86, 1, 0]);
-    header[8..12].copy_from_slice(&(64 + text.len() as u32 + reloc.len() as u32).to_le_bytes());
-    header[12..16].copy_from_slice(&((symbols.len() / 18) as u32).to_le_bytes());
-    if !reloc.is_empty() {
-        header[44..48].copy_from_slice(&(64 + text.len() as u32).to_le_bytes());
-        header[52..54].copy_from_slice(&((reloc.len() / 10) as u16).to_le_bytes());
+    let mut pdata = Vec::new();
+    let mut fixups = Vec::new();
+    // One UNWIND_INFO covers the common four-byte SUB RSP,104 prologue.
+    // UWOP_ALLOC_SMALL stores (104-8)/8 in the upper nibble.
+    let xdata = [1, 4, 1, 0, 4, 0xc2, 0, 0];
+    let mut sections = vec![(
+        b".text".as_slice(),
+        text.as_slice(),
+        reloc.as_slice(),
+        0x60500020u32,
+    )];
+    if !frames.is_empty() {
+        let info = (symbols.len() / 18) as u32;
+        symbols.extend(b"$unwind\0");
+        symbols.extend([0, 0, 0, 0, 3, 0, 0, 0, 3, 0]);
+        for &(symbol, len) in &frames {
+            for (target, addend) in [(symbol, 0), (symbol, len), (info, 0)] {
+                fixups.extend((pdata.len() as u32).to_le_bytes());
+                fixups.extend(target.to_le_bytes());
+                fixups.extend(3u16.to_le_bytes()); // IMAGE_REL_AMD64_ADDR32NB
+                pdata.extend(addend.to_le_bytes());
+            }
+        }
+        sections.push((b".pdata", &pdata, &fixups, 0x40300040));
+        sections.push((b".xdata", &xdata, &[], 0x40300040));
     }
-    header[20..25].copy_from_slice(b".text");
-    header[36..40].copy_from_slice(&(text.len() as u32).to_le_bytes());
-    header[40] = 64;
-    header[56..60].copy_from_slice(&0x60500020u32.to_le_bytes());
+    let mut header = vec![0u8; (20 + 40 * sections.len()).next_multiple_of(16)];
+    header[..4].copy_from_slice(&[0x64, 0x86, sections.len() as u8, 0]);
+    header[12..16].copy_from_slice(&((symbols.len() / 18) as u32).to_le_bytes());
+    let mut pos = header.len() as u32;
+    for (h, &(name, bytes, relocs, flags)) in header[20..]
+        .as_chunks_mut::<40>()
+        .0
+        .iter_mut()
+        .zip(&sections)
+    {
+        h[..name.len()].copy_from_slice(name);
+        h[16..20].copy_from_slice(&(bytes.len() as u32).to_le_bytes());
+        h[20..24].copy_from_slice(&pos.to_le_bytes());
+        pos += bytes.len() as u32;
+        if !relocs.is_empty() {
+            let count = u16::try_from(relocs.len() / 10)
+                .ok()
+                .filter(|&n| n != u16::MAX)
+                .ok_or(Error::other("COFF relocation limit"))?;
+            h[24..28].copy_from_slice(&pos.to_le_bytes());
+            h[32..34].copy_from_slice(&count.to_le_bytes());
+            pos += relocs.len() as u32;
+        }
+        h[36..40].copy_from_slice(&flags.to_le_bytes());
+    }
+    header[8..12].copy_from_slice(&pos.to_le_bytes());
     let size = strings.len() as u32;
     strings[..4].copy_from_slice(&size.to_le_bytes());
     let mut out = std::fs::File::create_new(path)?;
-    for part in [&header[..], &text, &reloc, &symbols, &strings] {
-        out.write_all(part)?;
+    out.write_all(&header)?;
+    for (_, bytes, relocs, _) in sections {
+        out.write_all(bytes)?;
+        out.write_all(relocs)?;
     }
-    eprintln!("GPUIR CUDA leaves={}", batch.len());
+    out.write_all(&symbols)?;
+    out.write_all(&strings)?;
+    eprintln!("GPUIR CUDA leaves={}", batch.len() - frames.len());
+    if !frames.is_empty() {
+        eprintln!("GPUIR CUDA frames={}", frames.len());
+    }
     Ok(())
 }

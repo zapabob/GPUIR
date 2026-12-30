@@ -106,7 +106,8 @@ pub fn pair(body: &Body<'_>, pos: usize) -> bool {
                         .all(|t| matches!(t.kind(), ty::Uint(ty::UintTy::U32)))
             }
             ty::Ref(_, t, _) => {
-                matches!(t.kind(),ty::Slice(elem) if !elem.is_bool() && flags(elem).is_some())
+                matches!(t.kind(), ty::Dynamic(..))
+                    || matches!(t.kind(),ty::Slice(elem) if !elem.is_bool() && flags(elem).is_some())
             }
             _ => false,
         }
@@ -173,10 +174,15 @@ pub fn wide_integer(body: &Body<'_>) -> Option<Vec<u32>> {
     Some(plan)
 }
 
-pub fn lower<'tcx>(tcx: TyCtxt<'tcx>, body: &Body<'tcx>) -> Option<Vec<u32>> {
-    translate(tcx, body, 0)
+pub fn lower<'tcx>(tcx: TyCtxt<'tcx>, body: &Body<'tcx>, targets: &[String]) -> Option<Vec<u32>> {
+    translate(tcx, body, 0, targets)
 }
-fn translate<'tcx>(tcx: TyCtxt<'tcx>, body: &Body<'tcx>, depth: u8) -> Option<Vec<u32>> {
+fn translate<'tcx>(
+    tcx: TyCtxt<'tcx>,
+    body: &Body<'tcx>,
+    depth: u8,
+    targets: &[String],
+) -> Option<Vec<u32>> {
     if depth > 3 {
         return None;
     }
@@ -197,6 +203,9 @@ fn translate<'tcx>(tcx: TyCtxt<'tcx>, body: &Body<'tcx>, depth: u8) -> Option<Ve
             }
             overflow[i] = Some(locals);
             locals += 1;
+            continue;
+        }
+        if i > 0 && i <= body.arg_count && matches!(decl.ty.kind(), ty::FnPtr(..)) {
             continue;
         }
         if (pair(body, i)) || (i > body.arg_count && decl.ty.is_never()) {
@@ -466,6 +475,103 @@ fn translate<'tcx>(tcx: TyCtxt<'tcx>, body: &Body<'tcx>, depth: u8) -> Option<Ve
             TerminatorKind::Call {
                 func: Operand::Constant(f),
                 args,
+                destination,
+                target: Some(to),
+                unwind,
+                ..
+            } if args.first().is_some_and(|a| {
+                matches!(a.node.ty(&body.local_decls,tcx).kind(),
+                    ty::Ref(_,t,_) if matches!(t.kind(),ty::Dynamic(..)))
+            }) && !matches!(
+                unwind,
+                UnwindAction::Cleanup(_) | UnwindAction::Terminate(_)
+            ) =>
+            {
+                let ty::FnDef(did, types) = f.const_.ty().kind() else {
+                    return None;
+                };
+                let inst = ty::Instance::try_resolve(
+                    tcx,
+                    ty::TypingEnv::fully_monomorphized(),
+                    did,
+                    types.skip_binder(),
+                )
+                .ok()??;
+                let ty::InstanceKind::Virtual(_, entry) = inst.def else {
+                    return None;
+                };
+                let sig = tcx.fn_sig(did).skip_binder().skip_binder();
+                let receiver = operand(&args[0].node)?.0 as usize;
+                if !pair(body, receiver)
+                    || args.len() > 4
+                    || sig.c_variadic()
+                    || sig.inputs().len() != args.len()
+                    || !matches!(
+                        sig.abi(),
+                        rustc_abi::ExternAbi::Rust | rustc_abi::ExternAbi::C { unwind: false }
+                    )
+                    || !matches!(
+                        flags(destination.ty(&body.local_decls, tcx).ty),
+                        Some(0 | 256 | 512 | 768)
+                    )
+                    || args[1..]
+                        .iter()
+                        .any(|a| !matches!(mode(&a.node), Some(0 | 256 | 512 | 768)))
+                    || entry == 0
+                    || entry > i32::MAX as usize / 8
+                {
+                    return None;
+                }
+                for (i, arg) in args.iter().enumerate() {
+                    emit(39, 0, value(&arg.node)?, (255, i as u64));
+                }
+                emit(
+                    38,
+                    slot(*destination)?,
+                    (64 - receiver as u32, 0),
+                    (255, ((entry as u64) << 32) | args.len() as u64),
+                );
+                emit(20, to.index() as u32, zero, zero);
+            }
+            TerminatorKind::Call {
+                func,
+                args,
+                destination,
+                target: Some(to),
+                unwind,
+                ..
+            } if matches!(func.ty(&body.local_decls, tcx).kind(), ty::FnPtr(..))
+                && !matches!(
+                    unwind,
+                    UnwindAction::Cleanup(_) | UnwindAction::Terminate(_)
+                ) =>
+            {
+                let sig = func.ty(&body.local_decls, tcx).fn_sig(tcx).skip_binder();
+                if sig.abi() != rustc_abi::ExternAbi::Rust
+                    || sig.c_variadic()
+                    || args.len() > 4
+                    || args.len() != sig.inputs().len()
+                    || sig
+                        .inputs_and_output
+                        .iter()
+                        .any(|t| !matches!(flags(t), Some(0 | 256 | 512 | 768)))
+                {
+                    return None;
+                }
+                for (i, arg) in args.iter().enumerate() {
+                    emit(39, 0, value(&arg.node)?, (255, i as u64));
+                }
+                emit(
+                    38,
+                    slot(*destination)?,
+                    operand(func)?,
+                    (255, args.len() as u64),
+                );
+                emit(20, to.index() as u32, zero, zero);
+            }
+            TerminatorKind::Call {
+                func: Operand::Constant(f),
+                args,
                 target: None,
                 unwind,
                 ..
@@ -544,7 +650,29 @@ fn translate<'tcx>(tcx: TyCtxt<'tcx>, body: &Body<'tcx>, depth: u8) -> Option<Ve
                 {
                     return None;
                 }
-                let sub = translate(tcx, &callee, depth + 1)?;
+                // A real call handles recursion and keeps the code size bounded.
+                let target = tcx.symbol_name(inst).name.to_string();
+                if let Ok(index) = targets.binary_search(&target) {
+                    if args.len() <= 4
+                        && matches!(flags(callee.return_ty()), Some(0 | 256 | 512 | 768))
+                        && callee.args_iter().all(|a| {
+                            matches!(flags(callee.local_decls[a].ty), Some(0 | 256 | 512 | 768))
+                        })
+                    {
+                        for (i, arg) in args.iter().enumerate() {
+                            emit(39, 0, value(&arg.node)?, (255, i as u64));
+                        }
+                        emit(
+                            40,
+                            slot(*destination)?,
+                            zero,
+                            (255, ((index as u64) << 32) | args.len() as u64),
+                        );
+                        emit(20, to.index() as u32, zero, zero);
+                        continue;
+                    }
+                }
+                let sub = translate(tcx, &callee, depth + 1, targets)?;
                 let base = locals;
                 let remap = |id: u32| {
                     if id == 255 {
@@ -580,7 +708,7 @@ fn translate<'tcx>(tcx: TyCtxt<'tcx>, body: &Body<'tcx>, depth: u8) -> Option<Ve
                     }
                     let d = match op {
                         0 | 20 | 21 | 25..=27 => t[1] + next_label,
-                        28 | 29 | 31 => 0,
+                        28 | 29 | 31 | 39 => 0,
                         23 | 24 => return None,
                         _ => remap(t[1])?,
                     };

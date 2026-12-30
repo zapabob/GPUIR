@@ -50,6 +50,21 @@ pub fn unit(tcx: TyCtxt<'_>) -> Result<crate::bridge::Unit, String> {
     if !matches!(tcx.sess.lto(), rustc_session::config::Lto::No) {
         return Err("use -Clto=off for GPU codegen".into());
     }
+    let mut targets = Vec::new();
+    if strict {
+        for cgu in tcx.collect_and_partition_mono_items(()).codegen_units {
+            for (item, _) in cgu.items() {
+                let MonoItem::Fn(instance) = item else {
+                    continue;
+                };
+                if instance.def_id().is_local() && matches!(instance.def, ty::InstanceKind::Item(_))
+                {
+                    targets.push(tcx.symbol_name(*instance).name.to_string());
+                }
+            }
+        }
+        targets.sort_unstable();
+    }
     let mut graphs = Vec::new();
     let mut names = std::collections::BTreeSet::new();
     let mut called = std::collections::BTreeSet::new();
@@ -155,7 +170,7 @@ pub fn unit(tcx: TyCtxt<'_>) -> Result<crate::bridge::Unit, String> {
                     .ok()
                     .is_some_and(|g| crate::native::plan(&g).is_some());
                 if let Some(program) = (!specialised)
-                    .then(|| crate::scalar::lower(tcx, body))
+                    .then(|| crate::scalar::lower(tcx, body, &targets))
                     .flatten()
                 {
                     programs.push((name, program));
@@ -196,11 +211,30 @@ pub fn unit(tcx: TyCtxt<'_>) -> Result<crate::bridge::Unit, String> {
     if !called.is_subset(&names) {
         return Err("callee missing from compilation unit".into());
     }
-    emit_unit(
+    let mut unit = emit_unit(
         graphs,
         programs,
         tcx.sess.opts.output_types.contains_key(&OutputType::Object),
-    )
+    )?;
+    // Resolve calls only after specialised and forwarded functions have joined the batch.
+    let indices: std::collections::BTreeMap<_, _> = unit
+        .native
+        .iter()
+        .enumerate()
+        .map(|(i, (s, _))| (s.clone(), i as u32))
+        .collect();
+    for (_, program) in &mut unit.native {
+        if program[0] != 6 {
+            continue;
+        }
+        for op in program[5..].as_chunks_mut::<8>().0 {
+            if op[0] == 40 {
+                let name = targets.get(op[7] as usize).ok_or("bad call index")?;
+                op[7] = *indices.get(name).ok_or("missing direct call target")?;
+            }
+        }
+    }
+    Ok(unit)
 }
 
 fn emit_unit(

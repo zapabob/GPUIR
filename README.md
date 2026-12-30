@@ -6,7 +6,7 @@ The repository also includes a standalone command-line tool for exploring a smal
 
 ## Direct CUDA verification (unreleased)
 
-Run `dual-test.cmd` after installing the pinned toolchain described below. It requires both an RTX 3080 and an RTX 5060 Ti. The runner selects each card by UUID, checks the model and compute capability reported by the CUDA generator, and compares the resulting CPU code with Rust reference implementations. It fails if either device is missing. Each run writes its own logs under `target\dual`.
+Run `dual-test.cmd` after installing the pinned toolchain described below. It requires both an RTX 3080 and an RTX 5060 Ti. The runner selects each card by UUID, checks the model and compute capability reported by the CUDA generator, and compares the resulting CPU code with Rust reference implementations. It compares the complete generated COFF objects byte for byte, including relocations and unwind records. It fails if either device is missing or if the objects differ. Each run writes its own logs under `target\dual`.
 
 To test another library, build the DLL and CUDA generator, then run these commands in Command Prompt.
 
@@ -19,7 +19,9 @@ set "GPUIR_GPU_ONLY="
 
 With `GPUIR_GPU_ONLY=1`, CUDA must emit every function in the library. The back end rejects split builds, standalone object output and LLVM fallback. The host runs rustc, checks types and borrows, lowers MIR and packages the object files. CUDA analyses live values, assigns temporary storage and emits x86-64 instructions and branch fixups. The test driver and the generated code run on the CPU.
 
-The suite checks 64 functions on each card. It covers loops, floating-point comparisons, checked integer arithmetic, selected generic functions, records, tuples and multiple slices, including 8-bit and 16-bit elements. For 128-bit integers, the [wide integer tests](tests/native/wide.rs) cover wrapping addition and subtraction, bitwise operations and a full-width constant. These operations require a single binary expression with no overflow checks remaining in MIR. The [feature tests](tests/native/features.rs) also run with both panic strategies. Generated failure paths transfer control to existing Rust runtime functions. The unwind test checks that the caller drops its guard. The abort test checks the diagnostic and exit status in a separate process.
+The suite checks 71 functions on each card. It covers loops, floating-point comparisons, checked integer arithmetic, selected generic functions, records, tuples and multiple slices, including 8-bit and 16-bit elements. For 128-bit integers, the [wide integer tests](tests/native/wide.rs) cover wrapping addition and subtraction, bitwise operations and a full-width constant. These operations require a single binary expression with no overflow checks remaining in MIR. The [feature tests](tests/native/features.rs) also run with both panic strategies. Generated failure paths transfer control to existing Rust runtime functions. The unwind test checks that the caller drops its guard. The abort test checks the diagnostic and exit status in a separate process.
+
+The [call tests](tests/native/callbacks.rs) exercise recursive calls, function pointers and virtual calls through two implementations of a trait. CUDA emits the calls, stack adjustments and register saves. The host writes the corresponding Win64 unwind records to `.pdata` and `.xdata`. A panic can cross these frames to reach a handler in the caller. The tests include a divide-by-zero panic under 64 levels of recursion. The callback bodies and concrete trait implementations in the driver are compiled by ordinary rustc.
 
 The general instruction path accepts up to four logical arguments, 32 basic blocks and 96 instructions per function. It shares seven temporary slots amongst values with disjoint lifetimes. Some functions exceed these limits even after optimisation. The specialised paths have separate limits.
 
@@ -121,4 +123,4 @@ The first two value identifiers denote the arguments. Instruction `i` defines va
 
 ## Limitations
 
-GPUIR does not yet implement the full Rust language on the GPU. General enum layouts, arbitrary trait calls, async state machines, unwinding through generated frames and destructors in those frames remain outside the direct path. The back end limits each function to 4,096 locals and 4,096 basic blocks. The standalone reader has a smaller scope and does not perform Rust borrow checking. Use the pinned rustc back end for Rust programs.
+GPUIR does not yet implement the full Rust language on the GPU. General enum layouts, arbitrary trait calls, async state machines and destructors in generated frames remain outside the direct path. The older graph path limits each function to 4,096 locals and 4,096 basic blocks. The standalone reader has a smaller scope and does not perform Rust borrow checking. Use the pinned rustc back end for Rust programs.

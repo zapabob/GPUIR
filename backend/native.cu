@@ -1,4 +1,4 @@
-// GPU instruction selection for Win64 leaf functions. No stack or nonvolatile registers.
+// GPU instruction selection for Win64 functions using volatile registers.
 #include <cuda_runtime.h>
 #include <cstdint>
 #include <cstdio>
@@ -150,11 +150,15 @@ int main() {
         p.op=static_cast<unsigned>(words.size());
         words.resize(p.op+p.a*8);
         if (fread(words.data()+p.op,sizeof(unsigned)*8,p.a,stdin)!=p.a) return 1;
-        unsigned labels=0;
+        unsigned labels=0,sites=0;
         for (unsigned i=0;i<p.a;i++) {
             const unsigned* s=words.data()+p.op+i*8;
             unsigned op=s[0]&255;
-            if ((s[0]&0xffff)>0x10ff || op>37 || (op==29 && s[6]>8)) return 1;
+            if ((s[0]&0xffff)>0x10ff || op>40 || (op==29 && s[6]>8)) return 1;
+            if ((op==38 && (s[6]>4 || s[7]>0xfffffff)) || (op==39 && s[6]>3)) return 1;
+            if (op==40 && (s[6]>4 || s[7]>=n)) return 1;
+            if ((op==38 || op==40) && s[0]!=op) return 1;
+            if (((op>=25 && op<=28) || op==40) && ++sites>48) return 1;
             if (op==37 && (s[4]<5 || s[4]>8)) return 1;
             if (op>=25 && op<=28 && (!i || s[-8]!=31)) return 1;
             if ((op==23 || op==24) && (!(s[0]>>16) || (s[0]>>16)>(p.b&255))) return 1;

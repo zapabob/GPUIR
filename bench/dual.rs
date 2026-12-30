@@ -26,6 +26,7 @@ fn check(dir: &Path, uuid: &str, name: &str, arch: &str) -> Result<()> {
         ("checked", "checked", 3),
         ("integer_checks", "integer_checks", 8),
         ("wide", "wide", 7),
+        ("callbacks", "callbacks", 7),
         ("unsupported", "", 0),
     ] {
         let (source, panic) = if case == "features_abort" {
@@ -74,13 +75,23 @@ fn check(dir: &Path, uuid: &str, name: &str, arch: &str) -> Result<()> {
             println!("{arch} rejected unsupported crate with LLVM fallback requested");
             continue;
         }
+        let frames = match case {
+            "callbacks" => count,
+            "features" | "features_abort" => 3,
+            "scalars" => 1,
+            _ => 0,
+        };
         if !result.status.success()
             || !log
                 .lines()
                 .any(|s| s == format!("GPUIR CUDA device={name} {arch}"))
             || !log
                 .lines()
-                .any(|s| s == format!("GPUIR CUDA leaves={count}"))
+                .any(|s| s == format!("GPUIR CUDA leaves={}", count - frames))
+            || (frames > 0
+                && !log
+                    .lines()
+                    .any(|s| s == format!("GPUIR CUDA frames={frames}")))
             || log.contains("LLVM")
             || log.contains("gpucc")
         {
@@ -121,6 +132,7 @@ fn check(dir: &Path, uuid: &str, name: &str, arch: &str) -> Result<()> {
         }
         let verdict = String::from_utf8(run.stdout)?;
         let expected = match case {
+            "callbacks" => "65536 callback, virtual and recursive cases, four caught panics and four guard drops passed",
             "checked" => "147 arithmetic",
             "integer_checks" => "558 signed",
             _ => "65536",
@@ -131,6 +143,51 @@ fn check(dir: &Path, uuid: &str, name: &str, arch: &str) -> Result<()> {
         fs::write(dir.join(format!("{case}.txt")), &verdict)?;
         print!("{name} {arch} {case} ({count} functions) {verdict}");
     }
+    Ok(())
+}
+// Compare only the generated object. Archive indices and Rust metadata are host output.
+fn object(mut archive: &[u8]) -> Result<&[u8]> {
+    archive = archive
+        .strip_prefix(b"!<arch>\n")
+        .ok_or("bad rlib signature")?;
+    let mut found = None;
+    while !archive.is_empty() {
+        let (header, tail) = archive.split_at_checked(60).ok_or("short archive header")?;
+        if &header[58..] != b"`\n" {
+            return Err("invalid archive member".into());
+        }
+        let size = std::str::from_utf8(&header[48..58])?
+            .trim()
+            .parse::<usize>()?;
+        let (member, rest) = tail.split_at_checked(size).ok_or("short archive member")?;
+        archive = rest.get(size % 2..).ok_or("missing archive padding")?;
+        if member.starts_with(&[0x64, 0x86])
+            && member.get(20..28) == Some(b".text\0\0\0")
+            && found.replace(member).is_some()
+        {
+            return Err("multiple native objects".into());
+        }
+    }
+    found.ok_or_else(|| "missing native object".into())
+}
+fn compare(root: &Path) -> Result<()> {
+    let mut count = 0;
+    for entry in fs::read_dir(root.join("sm_86"))? {
+        let file = entry?;
+        if file.path().extension().is_none_or(|ext| ext != "rlib") {
+            continue;
+        }
+        let a = fs::read(file.path())?;
+        let b = fs::read(root.join("sm_120").join(file.file_name()))?;
+        if object(&a)? != object(&b)? {
+            return Err(format!("different COFF objects in {:?}", file.file_name()).into());
+        }
+        count += 1;
+    }
+    if count == 0 {
+        return Err("no objects to compare".into());
+    }
+    println!("{count} identical COFF objects");
     Ok(())
 }
 fn main() -> Result<()> {
@@ -168,6 +225,7 @@ fn main() -> Result<()> {
     if failed {
         return Err("dual-device verification incomplete".into());
     }
+    compare(&root)?;
     println!("Both devices passed");
     Ok(())
 }

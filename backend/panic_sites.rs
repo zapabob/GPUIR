@@ -34,6 +34,16 @@ impl Sites {
         }
         for pair in program[5..].as_chunks::<8>().0.windows(2) {
             let op = pair[1][0];
+            if op == 40 {
+                let off = read_word(data)? as usize;
+                if count == 0 || off < 1 || code.get(off - 1..off + 4) != Some(&[0xe8, 0, 0, 0, 0])
+                {
+                    return Err(Error::other("invalid direct call"));
+                }
+                self.reloc(base + off as u32, pair[1][7], 4);
+                count -= 1;
+                continue;
+            }
             if !(25..=28).contains(&op) {
                 continue;
             }
@@ -41,7 +51,12 @@ impl Sites {
                 return Err(Error::other("missing CUDA panic site"));
             }
             let off = read_word(data)? as usize;
-            if off < 8 || code.get(off - 5..off + 4) != Some(&[0, 0, 0, 0, 0xe9, 0, 0, 0, 0]) {
+            let branch = if code.starts_with(&[0x48, 0x83, 0xec, 104]) {
+                0xe8
+            } else {
+                0xe9
+            };
+            if off < 8 || code.get(off - 5..off + 4) != Some(&[0, 0, 0, 0, branch, 0, 0, 0, 0]) {
                 return Err(Error::other("invalid CUDA panic fixup"));
             }
             let kind = if pair[0][6] != 0 { pair[0][6] } else { op };
@@ -65,7 +80,7 @@ impl Sites {
         strings: &mut Vec<u8>,
         first: u32,
     ) -> io::Result<()> {
-        if self.locations.len() > 21844 {
+        if self.locations.len() * 3 + self.relocations.len() / 10 >= u16::MAX as usize {
             return Err(Error::other("COFF relocation limit"));
         }
         for (offset, op, pos) in std::mem::take(&mut self.locations) {
@@ -119,7 +134,7 @@ impl Sites {
             text.extend((loc.col.0 as u32 + 1).to_le_bytes());
             text.extend(filename.bytes());
             self.reloc(offset - 5, local, 4); // AMD64_REL32, LEA
-            self.reloc(offset, target, 4); // AMD64_REL32, JMP
+            self.reloc(offset, target, 4); // AMD64_REL32, JMP or CALL
             self.reloc(start, local, 1); // AMD64_ADDR64, file pointer
         }
         Ok(())

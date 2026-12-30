@@ -1,16 +1,27 @@
-// Included inside Code. The four Win64 home slots and volatile registers
-// hold MIR locals. Neither stack adjustment nor a call is needed.
+// A non-leaf reserves 32 bytes of shadow space, eight spill slots and alignment.
+unsigned frame;
+__device__ void stack(unsigned prefix,unsigned op,unsigned modrm,unsigned offset) {
+    if (frame) { emit(prefix,op,modrm+0x40,0x24);imm(frame+offset); }
+    else emit(prefix,op,modrm,0x24,offset);
+}
+__device__ void preserve(bool restore) {
+    for(unsigned i=0;i<4;i++) {
+        emit(0x4c,restore?0x8b:0x89,0x44+i*8,0x24,32+i*8);
+        emit(0x66,0x48,0x0f,restore?0x6e:0x7e);
+        emit(0x44+i*8,0x24,64+i*8);
+    }
+}
 __device__ void store_slot(unsigned slot, unsigned reg) {
     if (slot>=16) {
         unsigned arg=slot&15;
         if (arg==4) emit(0x4c,0x89,0xc2);
-        else emit(0x48,0x8b,0x54,0x24,8+8*arg);
+        else stack(0x48,0x8b,0x54,8+8*arg);
         unsigned width=slot&0xf0;
         if (width==32) byte(0x48);
         if (width==64) byte(0x66);
         emit(width==48?0x88:0x89,0x82);imm((slot>>8)&0x7fffff);
     } else if (slot < 4) {
-        emit(reg>=8?0x4c:0x48,0x89,0x44+((reg&7)<<3),0x24,8+slot*8);
+        stack(reg>=8?0x4c:0x48,0x89,0x44+((reg&7)<<3),8+slot*8);
     } else if (slot < 8) {
         emit(reg>=8?0x4d:0x49,0x89,0xc0+((reg&7)<<3)+slot-4);
     } else {
@@ -23,14 +34,14 @@ __device__ void load_slot(unsigned slot, unsigned reg, const unsigned* literal) 
     } else if (slot>=16) {
         unsigned arg=slot&15;
         if (arg==4) emit(0x4c,0x89,0xc2);
-        else emit(0x48,0x8b,0x54,0x24,8+8*arg);
+        else stack(0x48,0x8b,0x54,8+8*arg);
         unsigned width=slot&0xf0;
         if (width==32) byte(0x48);
         if (width>=48) emit(0x0f,width==48?0xb6:0xb7);
         else byte(0x8b);
         byte(0x82+(reg<<3));imm((slot>>8)&0x7fffff);
     } else if (slot < 4) {
-        emit(0x48,0x8b,0x44+(reg<<3),0x24,8+slot*8);
+        stack(0x48,0x8b,0x44+(reg<<3),8+slot*8);
     } else if (slot < 8) {
         emit(0x49,0x8b,0xc0+(reg<<3)+slot-4);
     } else {
@@ -56,10 +67,13 @@ __device__ void floating(unsigned op,bool wide) {
 }
 __device__ void scalar(Plan p,const unsigned* stream) {
     unsigned offsets[32]={};
+    frame=0;
+    for(unsigned i=0;i<p.a;i++) if (stream[i*8]==38 || stream[i*8]==40) frame=104;
     // Near branches have a fixed width. The first pass determines every target.
     for (unsigned pass=0;pass<2;pass++) {
         size=0;
         site_count=0;
+        if (frame) emit(0x48,0x83,0xec,frame);
         for (unsigned j=0;j<(p.b&255);j++) {
             if (p.b&(256u<<j)) {
                 emit(0x66,0x48,0x0f,0x7e,0xc0+(j<<3));
@@ -74,14 +88,14 @@ __device__ void scalar(Plan p,const unsigned* stream) {
             if (op==20) {byte(0xe9);imm(offsets[d]-size-4);continue;}
             if (op==31) continue;
             if (op==37) {
-                emit(0x48,0x8b,0x44,0x24,8*s[4]);
+                stack(0x48,0x8b,0x44,8*s[4]);
                 store_slot(d,0);continue;
             }
             if (op==28) {
                 // &str is RCX:RDX, with track_caller in R8. The terminating
                 // jump skips the literal bytes placed after the instruction.
                 emit(0x48,0x8d,0x0d);imm(17);byte(0xba);imm(s[4]);
-                emit(0x4c,0x8d,0x05);imm(0);byte(0xe9);
+                emit(0x4c,0x8d,0x05);imm(0);byte(frame?0xe8:0xe9);
                 sites[site_count++]=size;imm(0);continue;
             }
             if (op==29) {
@@ -89,9 +103,22 @@ __device__ void scalar(Plan p,const unsigned* stream) {
                 continue;
             }
             load_slot(s[2],0,s+4);
+            if (op==39) {
+                emit(0x48,0x89,0x44,0x24,8*s[6]);continue;
+            }
+            if (op==38 || op==40) {
+                preserve(false);
+                for (unsigned j=0;j<s[6];j++)
+                    emit(j<2?0x48:0x4c,0x8b,0x44+8*(j<2?j+1:j-2),0x24,8*j);
+                // A virtual call uses rustc's resolved method index in the vtable.
+                if(op==40) {byte(0xe8);sites[site_count++]=size;imm(0);}
+                else if(s[7]) { emit(0xff,0x90);imm(8*s[7]); }
+                else emit(0xff,0xd0);
+                preserve(true);
+                store_slot(d,0);continue;
+            }
             if (op>=25 && op<=27) {
-                // Keep RSP unchanged. The diverging Rust routine unwinds straight
-                // to the caller, which owns the four home slots on Win64.
+                // Only leaves may tail-jump to the panic runtime.
                 if (op==25) {
                     load_slot(s[3],1,s+6);
                     emit(0x48,0x39,0xc8,0x0f,0x82);imm(offsets[d]-size-4);
@@ -100,7 +127,7 @@ __device__ void scalar(Plan p,const unsigned* stream) {
                     emit(0x84,0xc0,0x0f,s[6]?0x85:0x84);imm(offsets[d]-size-4);
                     emit(0x48,0x8d,0x0d);
                 }
-                imm(0);byte(0xe9);sites[site_count++]=size;imm(0);
+                imm(0);byte(frame?0xe8:0xe9);sites[site_count++]=size;imm(0);
                 continue;
             }
             if (op==32 || op==33) {
@@ -137,6 +164,7 @@ __device__ void scalar(Plan p,const unsigned* stream) {
             }
             if (op==22) {
                 if (s[0]&1024) emit(0x66,0x48,0x0f,0x6e,0xc0);
+                if(frame) emit(0x48,0x83,0xc4,frame);
                 byte(0xc3);continue;
             }
             if (op==30) {emit(0x48,0x63,0xc0);store_slot(d,0);continue;}
