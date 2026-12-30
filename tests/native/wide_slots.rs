@@ -20,6 +20,10 @@ fn check_types<const N: usize>(uuid: &str, ops: &[[u32; N]], abi: u32, expected:
 }
 
 fn run(uuid: &str, words: Vec<u32>, expected: i32) {
+    check_frame(uuid, words, expected, false);
+}
+
+fn check_frame(uuid: &str, words: Vec<u32>, expected: i32, large: bool) {
     let mut child = Command::new(std::env::var_os("GPUIR_NATIVE").unwrap())
         .env("CUDA_VISIBLE_DEVICES", uuid)
         .stdin(Stdio::piped())
@@ -33,6 +37,14 @@ fn run(uuid: &str, words: Vec<u32>, expected: i32) {
     if expected == 0 {
         let n = u32::from_le_bytes(out.stdout[..4].try_into().unwrap()) as usize;
         assert_eq!(out.stdout.len(), n + 8);
+        if large {
+            assert_eq!(&out.stdout[4..11], &[0x48, 0x81, 0xec, 8, 4, 0, 0]);
+            assert_eq!(
+                &out.stdout[n - 4..n + 4],
+                &[0x48, 0x81, 0xc4, 8, 4, 0, 0, 0xc3]
+            );
+            return;
+        }
         assert_eq!(&out.stdout[4..8], &[0x48, 0x83, 0xec, 120]);
         assert_eq!(&out.stdout[n - 1..n + 4], &[0x48, 0x83, 0xc4, 120, 0xc3]);
     } else {
@@ -55,10 +67,15 @@ fn main() {
             .unwrap();
         // Build N independent results, then fold them. Both original inputs
         // remain live until the last independent operation.
-        for n in [6, 7] {
+        for n in [6, 7, 24] {
             let mut ops: Vec<_> = (3..3 + n).map(|d| [1, d, 1, 2]).collect();
             ops.extend((4..3 + n).map(|r| [5, if r == 2 + n { 0 } else { 3 }, 3, r]));
-            generate(uuid, &ops, if n == 6 { 0 } else { 3 });
+            let mut words = vec![0xc0000001, 8, ops.len() as u32, 2, 0, 0];
+            for op in ops {
+                words.extend(op);
+                words.extend([0; 8]);
+            }
+            check_frame(uuid, words, 0, n >= 7);
         }
         generate(uuid, &[[1, 0, 3, 2]], 1);
         generate(uuid, &[[1, 0, 64, 2]], 1);

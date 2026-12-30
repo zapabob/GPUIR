@@ -37,7 +37,7 @@ fn check(dir: &Path, uuid: &str, name: &str, arch: &str) -> Result<()> {
         ("aggregates", "aggregates", 20),
         ("faults", "faults", 11),
         ("arms", "arms", 2),
-        ("spills", "spills", 4),
+        ("spills", "spills", 6),
         ("unsupported_aggregate", "", 0),
         ("unsupported_result", "", 0),
         ("guards_abort", "guards", 6),
@@ -106,7 +106,7 @@ fn check(dir: &Path, uuid: &str, name: &str, arch: &str) -> Result<()> {
             "callbacks" => count,
             "futures" => 5,
             "features" | "features_abort" => 3,
-            "spills" => 3,
+            "spills" => 5,
             "scalars" => 1,
             "conversions" => 9,
             "wide" => 30,
@@ -130,7 +130,7 @@ fn check(dir: &Path, uuid: &str, name: &str, arch: &str) -> Result<()> {
                 s.starts_with("GPUIR CUDA coff=")
                     && s.contains(&format!(" frames={frames} scopes="))
             })
-            || (case == "spills" && !log.lines().any(|s| s == "GPUIR CUDA spills=3"))
+            || (case == "spills" && !log.lines().any(|s| s == "GPUIR CUDA spills=5"))
             || log.contains("LLVM")
             || log.contains("gpucc")
         {
@@ -173,7 +173,7 @@ fn check(dir: &Path, uuid: &str, name: &str, arch: &str) -> Result<()> {
         let expected = match case {
             "aggregates"=>"65536 by-value aggregate cases passed",
             "faults"=>"65536 compound error cases passed",
-            "spills"=>"65536 spill cases and two unwinds passed",
+            "spills"=>"65536 spill cases and four unwinds passed",
             "arms"=>"65536 enum moves and 41-way matches passed",
             "futures"=>"65536 async inputs, two suspensions, wake counts, cancellation and panic cleanup passed",
             "callbacks" => "65536 callback, virtual and recursive cases, four caught panics and four guard drops passed",

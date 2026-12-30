@@ -26,13 +26,15 @@ __device__ void wide_incoming(bool rhs,unsigned location) {
 }
 
 // Each instruction carries two local numbers or 128-bit literals (slot 255).
-// The seven pairs fit the same 120-byte frame as the scalar unwind records.
+// Leave bytes 112..119 free for the sign of a division result.
 __device__ void wide_load(bool rhs,unsigned local,const unsigned* bits,const unsigned* slots) {
     if (local==255) {
         emit(rhs?0x49:0x48,rhs?0xb8:0xb9); imm(bits[0]); imm(bits[1]);
         emit(rhs?0x49:0x48,rhs?0xb9:0xba); imm(bits[2]); imm(bits[3]);
     } else if (slots[local]>=128) {
-        wide_incoming(rhs,slots[local]);
+        wide_incoming(rhs,slots[local]+frame-120);
+    } else if (slots[local]>=7) {
+        wide_incoming(rhs,120+16*(slots[local]-7));
     } else {
         unsigned off=slots[local]*16;
         emit(rhs?0x4c:0x48,0x8b,rhs?0x44:0x4c,0x24,off);
@@ -42,6 +44,7 @@ __device__ void wide_load(bool rhs,unsigned local,const unsigned* bits,const uns
 
 // Resolve loop-carried uses before assigning one stable location per local.
 __device__ bool wide_slots(Plan p,const unsigned* stream,unsigned* slots,Live* after) {
+    frame=120;
     Live in[49]={},conflict[64]={};
     in[p.a]=p.c?0:1;
     bool changed=true;
@@ -84,14 +87,15 @@ __device__ bool wide_slots(Plan p,const unsigned* stream,unsigned* slots,Live* a
     } else {slots[1]=0; slots[2]=1;}
     for (unsigned v=0;v<64;v++) {
         if ((assigned|incoming)&local_bit(v)) continue;
-        unsigned avail=0x7f;
+        Live avail=~0ULL;
         for (Live rest=assigned;rest;rest&=rest-1) {
             unsigned j=__ffsll(rest)-1;
             if ((conflict[v]&local_bit(j)) || (conflict[j]&local_bit(v)))
-                avail&=~(1u<<slots[j]);
+                avail&=~local_bit(slots[j]);
         }
         if (!avail) return false;
-        slots[v]=__ffs(avail)-1;
+        slots[v]=__ffsll(avail)-1;
+        if (slots[v]>=7) frame=wide_frame;
         assigned|=local_bit(v);
     }
     return true;
@@ -121,23 +125,36 @@ __device__ void wide_normalise(unsigned type) {
 }
 
 __device__ void wide_store(unsigned slot) {
+    if (slot>=7) {
+        unsigned off=120+16*(slot-7);
+        emit(0x48,0x89,0x84,0x24);imm(off);
+        emit(0x48,0x89,0x94,0x24);imm(off+8);
+        return;
+    }
     emit(0x48,0x89,0x44,0x24,16*slot,0x48,0x89,0x54,0x24,16*slot+8);
+}
+
+__device__ void wide_return() {
+    if (frame==120) emit(0x48,0x83,0xc4,120);
+    else {emit(0x48,0x81,0xc4);imm(frame);}
+    byte(0xc3);
 }
 
 __device__ bool wide_sequence(Plan p,const unsigned* stream) {
     Live after[48];
     unsigned slots[64],offset[48],fix[48];
     if (!wide_slots(p,stream,slots,after)) return false;
-    emit(0x48,0x83,0xec,120);
+    if (frame==120) emit(0x48,0x83,0xec,120);
+    else {emit(0x48,0x81,0xec);imm(frame);}
     if (p.c==2) {
-        emit(0x48,0x89,0x8c,0x24);imm(128);
-        emit(0x48,0x89,0x94,0x24);imm(136);
-        emit(0x4c,0x89,0x84,0x24);imm(144);
-        emit(0x4c,0x89,0x8c,0x24);imm(152);
-        unsigned off=128;
+        emit(0x48,0x89,0x8c,0x24);imm(frame+8);
+        emit(0x48,0x89,0x94,0x24);imm(frame+16);
+        emit(0x4c,0x89,0x84,0x24);imm(frame+24);
+        emit(0x4c,0x89,0x8c,0x24);imm(frame+32);
+        unsigned off=frame+8;
         for (unsigned v=1;v<=p.b;v++) {
             unsigned type=stream[12*p.a+v-1];
-            if (slots[v]<7) {
+            if (slots[v]<64) {
                 wide_incoming(false,off|(type<<16));
                 emit(0x48,0x89,0xc8);
                 wide_store(slots[v]);
@@ -169,7 +186,7 @@ __device__ bool wide_sequence(Plan p,const unsigned* stream) {
         }
         wide_load(false,s[2],s+4,slots);
         if (s[0]==28) {
-            emit(0x48,0x89,0xc8,0x48,0x83,0xc4,120,0xc3);
+            emit(0x48,0x89,0xc8);wide_return();
             continue;
         }
         if (s[0]==15) {
@@ -198,7 +215,7 @@ __device__ bool wide_sequence(Plan p,const unsigned* stream) {
         if (i+1==p.a || !(after[i]&local_bit(dst))) continue;
         wide_store(slots[dst]);
     }
-    if (!p.c) emit(0x48,0x83,0xc4,120,0xc3);
+    if (!p.c) wide_return();
     if (size>sizeof(data)) return false;
     for (unsigned i=0;i<p.a;i++) {
         const unsigned* s=stream+12*i;

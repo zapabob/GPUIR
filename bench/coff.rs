@@ -79,6 +79,19 @@ fn spill_records() {
                 assert_eq!(xdata[20..24], 1u32.to_le_bytes());
             }
         }
+        let wide = 1 << 30;
+        let frame = tables(device, &[16, 1, 0, 0, 1, 0, 0, 0, 16, wide, 0, 0]);
+        assert!(frame.status.success());
+        assert_eq!(frame.stdout[152..156], 8u32.to_le_bytes());
+        assert_eq!(&frame.stdout[144 + 42 + 8..], &[1, 7, 2, 0, 7, 1, 129, 0]);
+        for invalid in [
+            &[16, 1, 0, 0, 1, 0, 0, 0, 16, wide | large, 0, 0][..],
+            &[16, 1, 0, 0, 1, 1, 1, 0, 16, wide | 1, 0, 0, 7, 9, 10],
+        ] {
+            let rejected = tables(device, invalid);
+            assert_eq!(rejected.status.code(), Some(5));
+            assert!(rejected.stdout.is_empty());
+        }
         let bad = tables(device, &[16, 1, 0, 0, 1, 0, 0, 0, 16, large | 49, 0, 0]);
         assert_eq!(bad.status.code(), Some(5));
         assert!(bad.stdout.is_empty());

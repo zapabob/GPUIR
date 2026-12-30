@@ -13,7 +13,8 @@ constexpr unsigned scalar_labels=128;
 constexpr unsigned scalar_instructions=512;
 // Keep the shadow, register save and guard areas at their existing offsets.
 constexpr unsigned spill_frame=120+8*(64-12);
-static_assert(spill_frame%16==8);
+constexpr unsigned wide_frame=120+16*(64-7);
+static_assert(spill_frame%16==8 && wide_frame%16==8);
 #include "allocate.cuh"
 static_assert(scalar_instructions*sizeof(Live)==4096);
 struct Code {

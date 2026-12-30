@@ -4,9 +4,9 @@ struct Tables {
     unsigned text, info, calls, panics, frames, handlers, ranges;
     __host__ __device__ unsigned header() const { return frames ? 144 : 64; }
     __host__ __device__ unsigned relocs() const { return calls+3*panics; }
-    __host__ __device__ unsigned xbytes(bool spills) const { return frames ? 8+8*unsigned(spills)+16*(handlers+ranges) : 0; }
+    __host__ __device__ unsigned xbytes(unsigned spills) const { return frames ? 8+8*((spills&1)+(spills>>1))+16*(handlers+ranges) : 0; }
     __host__ __device__ unsigned xrefs() const { return handlers+3*ranges; }
-    __host__ __device__ unsigned size(bool spills) const {
+    __host__ __device__ unsigned size(unsigned spills) const {
         return header()+10*relocs()+42*frames+xbytes(spills)+10*xrefs();
     }
 };
@@ -26,18 +26,18 @@ __device__ void section(uint8_t* h,const char* name,unsigned bytes,unsigned pos,
     }
     put_word(h+36,flags);
 }
-__device__ void prologue(uint8_t* p,bool cleanup,bool large=false) {
+__device__ void prologue(uint8_t* p,bool cleanup,unsigned large=0) {
     if (large) {
         // UWOP_ALLOC_LARGE takes two slots, including the scaled frame size.
         put_word(p,cleanup ? 0x00020711 : 0x00020701);
-        put_word(p+4,0x0107|((spill_frame/8)<<16));
+        put_word(p+4,0x0107|(((large==2?wide_frame:spill_frame)/8)<<16));
         return;
     }
     // SUB RSP,120 occupies four bytes. UWOP_ALLOC_SMALL encodes (120-8)/8.
     put_word(p,cleanup ? 0x00010411 : 0x00010401);
     put_word(p+4,0xe204);
 }
-__global__ void coff(Tables t,bool spills,const unsigned* requests,uint8_t* out) {
+__global__ void coff(Tables t,unsigned spills,const unsigned* requests,uint8_t* out) {
     const unsigned i=blockIdx.x*blockDim.x+threadIdx.x;
     auto rel=out+t.header();
     auto pdata=rel+10*t.relocs();
@@ -54,7 +54,8 @@ __global__ void coff(Tables t,bool spills,const unsigned* requests,uint8_t* out)
             section(out+60,".pdata",12*t.frames,pos,3*t.frames,0x40300040);
             section(out+100,".xdata",t.xbytes(spills),pos+42*t.frames,t.xrefs(),0x40300040);
             prologue(xdata,false);
-            if (spills) prologue(xdata+t.xbytes(false),false,true);
+            if (spills&1) prologue(xdata+t.xbytes(0),false,1);
+            if (spills&2) prologue(xdata+t.xbytes(spills&1),false,2);
         }
     }
     if (i<t.calls) fix(rel+10*i,requests[2*i],requests[2*i+1],4);
@@ -68,9 +69,10 @@ __global__ void coff(Tables t,bool spills,const unsigned* requests,uint8_t* out)
     if (i>=t.frames) return;
     const auto frames=requests+2*t.calls+4*t.panics;
     const auto f=frames+5*i;
-    const unsigned sym=f[0], count=f[2]&0x7fffffffu, h=f[3], first=f[4];
-    const bool large=f[2]>>31;
-    const unsigned unwind=count ? 8+16*(h+first) : (large?t.xbytes(false):0);
+    const unsigned sym=f[0], count=f[2]&0x3fffffffu, h=f[3], first=f[4];
+    // Bit 31 selects a scalar frame and bit 30 a wide frame.
+    const unsigned large=(f[2]>>31)|((f[2]>>29)&2);
+    const unsigned unwind=count ? 8+16*(h+first) : (large?t.xbytes(large==2?(spills&1):0):0);
     put_word(pdata+12*i+4,f[1]);
     put_word(pdata+12*i+8,unwind);
     fix(prel+30*i,12*i,sym);
@@ -100,7 +102,7 @@ static bool finish_coff(unsigned n) {
     const unsigned count=2*t.calls+4*t.panics+5*t.frames+3*t.ranges;
     std::vector<unsigned> req(count);
     if (count && fread(req.data(),4,count,stdin)!=count) return false;
-    bool spills=false;
+    unsigned spills=0;
     unsigned handlers=0,ranges=0;
     for (unsigned i=0;i<t.calls;i++)
         if (req[2*i]>=t.text || req[2*i+1]>=n) return false;
@@ -110,8 +112,9 @@ static bool finish_coff(unsigned n) {
     }
     for (unsigned i=0;i<t.frames;i++) {
         auto f=req.data()+2*t.calls+4*t.panics+5*i;
-        const unsigned scopes=f[2]&0x7fffffffu;
-        spills|=bool(f[2]>>31);
+        const unsigned scopes=f[2]&0x3fffffffu;
+        if ((f[2]>>30)==3 || ((f[2]>>30)==1 && scopes)) return false;
+        spills|=(f[2]>>31)|((f[2]>>29)&2);
         if (f[0]>=n || !f[1] || f[1]>4096 || scopes>48 || f[3]!=handlers || f[4]!=ranges) return false;
         handlers+=scopes!=0;
         ranges+=scopes;
