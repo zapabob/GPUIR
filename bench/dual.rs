@@ -1,5 +1,6 @@
 //! Require both target architectures and check the device selected by CUDA itself.
 mod layout;
+mod scalar_limits;
 use std::{env, fs, path::Path, process::Command};
 type Result<T> = std::result::Result<T, Box<dyn std::error::Error>>;
 fn compiler() -> Result<Command> {
@@ -17,6 +18,7 @@ fn check(dir: &Path, uuid: &str, name: &str, arch: &str) -> Result<()> {
     let plugin = fs::canonicalize("target/rustc_codegen_gpuir.dll")?;
     fs::create_dir_all(dir)?;
     layout::check(uuid, name, arch)?;
+    scalar_limits::check(uuid);
     for (case, test, count) in [
         ("kernels", "backend", 5),
         ("recurrences", "recurrences", 5),
@@ -34,7 +36,7 @@ fn check(dir: &Path, uuid: &str, name: &str, arch: &str) -> Result<()> {
         ("futures", "futures", 8),
         ("aggregates", "aggregates", 20),
         ("faults", "faults", 11),
-        ("unsupported_arms", "", 0),
+        ("arms", "arms", 2),
         ("unsupported_aggregate", "", 0),
         ("unsupported_result", "", 0),
         ("guards_abort", "guards", 6),
@@ -80,10 +82,7 @@ fn check(dir: &Path, uuid: &str, name: &str, arch: &str) -> Result<()> {
         if count == 0 {
             if result.status.success()
                 || !log.contains(
-                    if matches!(
-                        case,
-                        "unsupported_aggregate" | "unsupported_result" | "unsupported_arms"
-                    ) {
+                    if matches!(case, "unsupported_aggregate" | "unsupported_result") {
                         "unsupported aggregate ABI or MIR"
                     } else if case == "unsupported_future" {
                         "unsupported poll layout"
@@ -171,6 +170,7 @@ fn check(dir: &Path, uuid: &str, name: &str, arch: &str) -> Result<()> {
         let expected = match case {
             "aggregates"=>"65536 by-value aggregate cases passed",
             "faults"=>"65536 compound error cases passed",
+            "arms"=>"65536 enum moves and 41-way matches passed",
             "futures"=>"65536 async inputs, two suspensions, wake counts, cancellation and panic cleanup passed",
             "callbacks" => "65536 callback, virtual and recursive cases, four caught panics and four guard drops passed",
             "guards"=>"65536 guard cases and six unwind paths passed",

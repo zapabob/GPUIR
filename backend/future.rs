@@ -403,7 +403,8 @@ fn compile<'t>(
         }
         mem(layout.fields.offset(tag_field.index()).bytes(), 48)?
     };
-    if b.local_decls.len() > 59 || b.basic_blocks.len() > 96 {
+    use crate::scalar::{MAX_LABELS, MAX_OPS};
+    if b.local_decls.len() > 59 || b.basic_blocks.len() > MAX_OPS {
         return None;
     }
     let arg_count = b.arg_count + usize::from(ctor);
@@ -764,20 +765,17 @@ fn compile<'t>(
     }
     // Exception-only blocks have become scope table entries. Compact the
     // remaining block numbers before CUDA builds its liveness graph.
-    let mut labels = [None; 96];
+    let mut labels = vec![None; b.basic_blocks.len()];
     let mut count = 0;
     for op in stream[5..].as_chunks::<8>().0 {
         if op[0] == 0 {
-            labels[op[1] as usize] = Some(count);
+            *labels.get_mut(op[1] as usize)? = Some(count);
             count += 1;
         }
     }
-    if count > 32 {
-        return None;
-    }
     for op in stream[5..].as_chunks_mut::<8>().0 {
         if matches!(op[0], 0 | 20 | 21 | 26) {
-            op[1] = labels[op[1] as usize]?;
+            op[1] = (*labels.get(op[1] as usize)?)?;
         }
     }
     // Adjacent basic blocks can fall through, even after cleanup extraction.
@@ -796,15 +794,15 @@ fn compile<'t>(
     }
     // A fall-through label with no incoming branch consumes an instruction
     // without changing control flow. Preserve entry and every branch target.
-    if keep > 96 {
-        let mut used = [false; 32];
+    if keep > MAX_OPS || count as usize > MAX_LABELS {
+        let mut used = vec![false; count as usize];
         used[0] = true;
         for op in &ops[..keep] {
             if matches!(op[0], 20 | 21 | 26) {
                 used[op[1] as usize] = true;
             }
         }
-        let mut remap = [0; 32];
+        let mut remap = vec![0; used.len()];
         count = 0;
         for (i, &live) in used.iter().enumerate() {
             if live {
@@ -829,5 +827,5 @@ fn compile<'t>(
     stream.truncate(5 + keep * 8);
     stream[3] = count;
     stream[1] = ((stream.len() - 5) / 8) as u32;
-    (stream[1] <= 96).then_some(stream)
+    (stream[1] as usize <= MAX_OPS && count as usize <= MAX_LABELS).then_some(stream)
 }

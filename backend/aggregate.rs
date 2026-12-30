@@ -1,6 +1,6 @@
 //! Scalarise aggregate MIR using rustc's physical field offsets. Source order
 //! selects the field, whereas the ABI chooses its home in memory or registers.
-use crate::scalar::{flags, memory_width};
+use crate::scalar::{flags, memory_width, MAX_LABELS, MAX_OPS};
 use rustc_middle::{
     mir::*,
     ty::{
@@ -350,7 +350,7 @@ struct Stream(Vec<u32>);
 impl Stream {
     fn label(&mut self) -> Option<u32> {
         let next = self.0[3];
-        if next >= 32 {
+        if next as usize >= MAX_LABELS {
             return None;
         }
         self.0[3] += 1;
@@ -373,7 +373,10 @@ impl Stream {
     }
 }
 pub fn lower<'t>(tcx: TyCtxt<'t>, b: &Body<'t>, modes: &[&PassMode]) -> Option<Vec<u32>> {
-    if modes.len() != b.arg_count + 1 || b.basic_blocks.len() > 32 || b.local_decls.len() > 64 {
+    if modes.len() != b.arg_count + 1
+        || b.basic_blocks.len() > MAX_LABELS
+        || b.local_decls.len() > 64
+    {
         return None;
     }
     let env = ty::TypingEnv::fully_monomorphized();
@@ -624,7 +627,7 @@ pub fn lower<'t>(tcx: TyCtxt<'t>, b: &Body<'t>, modes: &[&PassMode]) -> Option<V
             }
             _ => return None,
         }
-        if out.0.len() > 5 + 96 * 8 {
+        if out.0.len() > 5 + MAX_OPS * 8 {
             return None;
         }
     }

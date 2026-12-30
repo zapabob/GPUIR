@@ -1,5 +1,6 @@
 // GPU instruction selection for Win64 functions using volatile registers.
 #include <cuda_runtime.h>
+#include <bitset>
 #include <cstdint>
 #include <cstdio>
 #include <fcntl.h>
@@ -7,10 +8,18 @@
 #include <vector>
 
 struct Plan { uint32_t kind, a, b, c, op; };
+// Keep in step with backend/scalar.rs. The wire format is unchanged.
+constexpr unsigned scalar_labels=128;
+constexpr unsigned scalar_instructions=512;
 #include "allocate.cuh"
+static_assert(scalar_instructions*sizeof(Live)==4096);
 struct Code {
     uint32_t size;
-    uint8_t data[4096];
+    // A thread finishes liveness analysis before it writes the first byte.
+    union {
+        uint8_t data[4096];
+        Live live[scalar_instructions];
+    };
     unsigned site_count;
     unsigned sites[48];
     __device__ void byte(unsigned v) {
@@ -134,7 +143,11 @@ __global__ void generate(const Plan* plans, Code* results, unsigned n,unsigned* 
     }
     else if (plans[i].kind==6) {
         auto instructions=stream+plans[i].op;
-        if (allocate_slots(plans[i],instructions)) code.scalar(plans[i],instructions);
+        // Reuse the instruction indices as byte offsets during the two output passes.
+        unsigned labels[scalar_labels];
+        code.live[0]=0;
+        if (allocate_slots(plans[i],instructions,labels,code.live))
+            code.scalar(plans[i],instructions,labels);
     }
     else if (plans[i].kind==5) {
         Plan p=plans[i];
@@ -221,11 +234,13 @@ int main() {
             continue;
         }
         if (p.kind!=6) continue;
-        if (!extended || !p.a || p.a>96 || (p.b&255)>4 || (p.b>>16)>3 || !p.c || p.c>32) return 1;
+        if (!extended || !p.a || p.a>scalar_instructions || (p.b&255)>4 ||
+            (p.b>>16)>3 || !p.c || p.c>scalar_labels || p.c>p.a) return 1;
         p.op=static_cast<unsigned>(words.size());
         words.resize(p.op+p.a*8);
         if (fread(words.data()+p.op,sizeof(unsigned)*8,p.a,stdin)!=p.a) return 1;
-        unsigned labels=0,sites=0;
+        std::bitset<scalar_labels> labels;
+        unsigned sites=0;
         for (unsigned i=0;i<p.a;i++) {
             const unsigned* s=words.data()+p.op+i*8;
             unsigned op=s[0]&255;
@@ -242,12 +257,11 @@ int main() {
             if ((op==0 || op==20 || op==21 || (op>=25 && op<=27)) ? s[1]>=p.c : !valid_slot(s[1],p.b&255)) return 1;
             if ((!valid_slot(s[2],p.b&255) && s[2]!=255) || (!valid_slot(s[3],p.b&255) && s[3]!=255)) return 1;
             if (op==0) {
-                unsigned bit=1u<<s[1];
-                if (labels&bit) return 1;
-                labels|=bit;
+                if (labels[s[1]]) return 1;
+                labels[s[1]]=true;
             }
         }
-        if (labels!=(0xffffffffu>>(32-p.c))) return 1;
+        if (labels.count()!=p.c) return 1;
     }
     unsigned* stream=nullptr;
     std::vector<unsigned> offsets{0};
@@ -293,10 +307,13 @@ int main() {
     if (results) cudaFree(results);
     cudaFree(plans);
     if (!good) return 2;
+    // Reject the entire batch before publishing a header or any earlier function.
+    for (const auto& c:output) {
+        if (c.site_count>48 || !c.size || c.size>sizeof(c.data)) return 3;
+    }
     if (object) {
         unsigned bytes=8+unsigned(image.size());
         for (const auto& c:output) {
-            if (c.site_count>48 || !c.size || c.size>sizeof(c.data)) return 3;
             bytes+=8+4*c.site_count;
         }
         if (fwrite(&bytes,4,1,stdout)!=1) return 4;
@@ -307,7 +324,6 @@ int main() {
         fprintf(stderr,"GPUIR CUDA layout=%u\n",n);
     }
     for (const auto& c:output) {
-        if (c.site_count>48 || !c.size || c.size>sizeof(c.data)) return 3;
         if (fwrite(&c.size,sizeof(c.size),1,stdout)!=1 ||
             (!packed && fwrite(c.data,1,c.size,stdout)!=c.size)) return 4;
         if (extended && (fwrite(&c.site_count,sizeof(unsigned),1,stdout)!=1 ||

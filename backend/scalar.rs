@@ -4,6 +4,10 @@ use rustc_middle::{
     ty::{self, TyCtxt},
 };
 
+// Mirrored by the CUDA plan reader and exercised by the wire boundary tests.
+pub(crate) const MAX_LABELS: usize = 128;
+pub(crate) const MAX_OPS: usize = 512;
+
 pub fn required() -> bool {
     std::env::var("GPUIR_GPU_ONLY").as_deref() == Ok("1")
 }
@@ -689,7 +693,7 @@ fn translate<'tcx>(
         return None;
     }
     let mut next_label = body.basic_blocks.len() as u32;
-    if body.arg_count > 4 || body.local_decls.len() > 59 || body.basic_blocks.len() > 32 {
+    if body.arg_count > 4 || body.local_decls.len() > 59 || body.basic_blocks.len() > MAX_LABELS {
         return None;
     }
     // Reserve slots 60..63 for the second components of ABI pairs.
@@ -1477,7 +1481,7 @@ fn translate<'tcx>(
                         None
                     }
                 };
-                if next_label + sub[3] > 32 {
+                if (next_label + sub[3]) as usize > MAX_LABELS {
                     return None;
                 }
                 for (i, arg) in args.iter().enumerate() {
@@ -1636,7 +1640,7 @@ fn translate<'tcx>(
     }
     words[3] = next_label;
     words[1] = ((words.len() - 5) / 8) as u32;
-    (words[1] <= 96 && next_label <= 32).then_some(words)
+    (words[1] as usize <= MAX_OPS && next_label as usize <= MAX_LABELS).then_some(words)
 }
 
 pub(crate) fn binary(op: BinOp, m: u32) -> Option<u32> {

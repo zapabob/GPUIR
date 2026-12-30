@@ -10,10 +10,10 @@ __device__ bool branch(unsigned op) {
 __device__ bool assigns(unsigned op) {
     return op!=0 && !branch(op) && op!=22 && op!=24 && op!=28 && op!=29 && op!=31 && op!=39 && (op<41 || op==47);
 }
-__device__ bool allocate_slots(Plan plan,unsigned* stream) {
-    unsigned labels[32]={};
-    Live in[97]={}, conflict[64]={}, active=0;
+__device__ bool allocate_slots(Plan plan,unsigned* stream,unsigned* labels,Live* in) {
+    Live conflict[64]={}, active=0;
     for(unsigned i=0;i<plan.a;i++) {
+        in[i]=0;
         auto s=stream+8*i;
         if ((s[0]&255)==0) labels[s[1]]=i;
     }
@@ -24,7 +24,8 @@ __device__ bool allocate_slots(Plan plan,unsigned* stream) {
         for (unsigned i=plan.a;i--!=0;) {
             auto s=stream+8*i;
             unsigned op=s[0]&255;
-            Live out=(op==20 || op==22 || op==46 || op==49 || op==50 || (op>=25 && op<=28))?0:in[i+1];
+            Live out=(i+1==plan.a || op==20 || op==22 || op==46 || op==49 || op==50 ||
+                      (op>=25 && op<=28))?0:in[i+1];
             if (branch(op)) out|=in[labels[s[1]]];
             Live def=assigns(op)?local_bit(s[1]):0;
             Live use=local_bit(s[2])|local_bit(s[3]);

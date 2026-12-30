@@ -69,8 +69,7 @@ __device__ void floating(unsigned op,bool wide) {
         emit(0x66,0x48,0x0f,0x7e,0xe0);
     }
 }
-__device__ void scalar(Plan p,const unsigned* stream) {
-    unsigned offsets[32]={};
+__device__ void scalar(Plan p,const unsigned* stream,unsigned* offsets) {
     frame=0;
     for(unsigned i=0;i<p.a;i++) if (stream[i*8]==38 || (stream[i*8]>=40 && stream[i*8]<=45)) frame=120;
     // Near branches have a fixed width. The first pass determines every target.
