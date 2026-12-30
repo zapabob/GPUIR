@@ -21,6 +21,35 @@ struct Code {
     __device__ void imm(unsigned v) { emit(v,v>>8,v>>16,v>>24); }
     #include "scalar.cuh"
 
+    // RCX:RDX (low first), R8:R9 -> RAX:RDX. Only the low 128 bits survive.
+    __device__ void wide(unsigned op) {
+        emit(0x48,0x89,0xc8); // rax = low
+        if (op==6) {
+            emit(0x49,0x0f,0xaf,0xd0); // rdx *= r8
+            emit(0x4c,0x0f,0xaf,0xc9); // r9 *= rcx
+            emit(0x49,0x01,0xd1);      // r9 += rdx
+            emit(0x49,0xf7,0xe0);      // rdx:rax = rax * r8
+            emit(0x4c,0x01,0xca);      // add cross terms to high half
+        } else if (op>=7) {
+            // SHLD/SHRD mask CL to six bits. Apply bit six separately.
+            emit(0x44,0x89,0xc1,0xf6,0xc1,0x40); // ecx = r8d, test cl,64
+            if (op==7) {
+                emit(0x74,5,0x48,0x89,0xc2,0x31,0xc0); // high = low, low = 0
+                emit(0x48,0x0f,0xa5,0xc2,0x48,0xd3,0xe0);
+            } else {
+                emit(0x74,op==9?7:5,0x48,0x89,0xd0); // low = high
+                if (op==9) emit(0x48,0xc1,0xfa,63);
+                else emit(0x31,0xd2);
+                emit(0x48,0x0f,0xad,0xd0,0x48,0xd3,op==9?0xfa:0xea);
+            }
+        } else {
+            const unsigned low[]={0,0x01,0x29,0x21,0x09,0x31};
+            const unsigned high[]={0,0x11,0x19,0x21,0x09,0x31};
+            emit(0x4c,low[op],0xc0,0x4c,high[op],0xca);
+        }
+        byte(0xc3);
+    }
+
     // Sum a*i + b*step + c for i in 0..n, modulo 2^32.
     __device__ void sum(Plan p) {
         if (p.kind == 1) emit(0x41,0x89,0xd0); // r8d = n (two parameters)
@@ -95,10 +124,7 @@ __global__ void generate(const Plan* plans, Code* results, unsigned n,unsigned* 
             code.emit(0x49,0xb8);code.imm(k[0]);code.imm(k[1]);
             code.emit(0x49,0xb9);code.imm(k[2]);code.imm(k[3]);
         }
-        // (RCX,RDX) op (R8,R9) -> (RAX,RDX). Preserve carry between halves.
-        const unsigned low[]={0,0x01,0x29,0x21,0x09,0x31};
-        const unsigned high[]={0,0x11,0x19,0x21,0x09,0x31};
-        code.emit(0x48,0x89,0xc8,0x4c,low[p.a],0xc0,0x4c,high[p.a],0xca,0xc3);
+        code.wide(p.a);
     }
     else if (plans[i].kind==6) {
         auto instructions=stream+plans[i].op;
@@ -150,7 +176,7 @@ int main() {
     for (auto& p:input) {
         if (fread(&p,sizeof(Plan),1,stdin)!=1 || p.kind<1 || p.kind>7) return 1;
         if (p.kind==7) {
-            if (!extended || p.a<1 || p.a>5 || p.b<1 || p.b>2) return 1;
+            if (!extended || p.a<1 || p.a>9 || p.b<1 || p.b>2) return 1;
             p.op=static_cast<unsigned>(words.size());
             words.resize(p.op+4);
             if (fread(words.data()+p.op,sizeof(unsigned),4,stdin)!=4) return 1;

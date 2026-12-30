@@ -27,7 +27,7 @@ fn check(dir: &Path, uuid: &str, name: &str, arch: &str) -> Result<()> {
         ("features_abort", "features", 12),
         ("checked", "checked", 3),
         ("integer_checks", "integer_checks", 8),
-        ("wide", "wide", 7),
+        ("wide", "wide", 14),
         ("callbacks", "callbacks", 7),
         ("guards", "guards", 6),
         ("futures", "futures", 8),
@@ -231,7 +231,10 @@ fn main() -> Result<()> {
     let time = std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)?
         .as_millis();
-    let root = Path::new("target/dual").join(time.to_string());
+    let root = env::var_os("GPUIR_NVME_DIR")
+        .map_or_else(|| Path::new("target").to_owned(), Into::into)
+        .join("dual")
+        .join(time.to_string());
     println!("Evidence {}", root.display());
     let mut failed = false;
     for (model, arch) in [

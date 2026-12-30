@@ -133,7 +133,7 @@ pub fn wide_integer(body: &Body<'_>) -> Option<Vec<u32>> {
         t.kind(),
         ty::Uint(ty::UintTy::U128) | ty::Int(ty::IntTy::I128)
     ) || !matches!(body.arg_count, 1 | 2)
-        || body.args_iter().any(|a| body.local_decls[a].ty != t)
+        || body.local_decls[Local::from_usize(1)].ty != t
         || body.basic_blocks.len() != 1
     {
         return None;
@@ -142,9 +142,20 @@ pub fn wide_integer(body: &Body<'_>) -> Option<Vec<u32>> {
     if !matches!(bb.terminator.kind, TerminatorKind::Return) {
         return None;
     }
-    let [stmt] = bb.statements.as_slice() else {
-        return None;
+    let mut stmts = bb.statements.iter().filter(|s| {
+        !matches!(
+            s.kind,
+            StatementKind::StorageLive(_) | StatementKind::StorageDead(_)
+        )
+    });
+    let first = stmts.next()?;
+    let (mask, stmt) = match stmts.next() {
+        Some(last) => (Some(first), last),
+        None => (None, first),
     };
+    if stmts.next().is_some() {
+        return None;
+    }
     let StatementKind::Assign(assign) = &stmt.kind else {
         return None;
     };
@@ -160,13 +171,42 @@ pub fn wide_integer(body: &Body<'_>) -> Option<Vec<u32>> {
         BinOp::BitAnd => 3,
         BinOp::BitOr => 4,
         BinOp::BitXor => 5,
+        BinOp::Mul | BinOp::MulUnchecked => 6,
+        BinOp::Shl | BinOp::ShlUnchecked => 7,
+        BinOp::Shr | BinOp::ShrUnchecked if matches!(t.kind(), ty::Int(_)) => 9,
+        BinOp::Shr | BinOp::ShrUnchecked => 8,
         _ => return None,
     };
+    let mut source = 2;
+    if body.arg_count == 2 {
+        let rhs = body.local_decls[Local::from_usize(2)].ty;
+        if rhs != t && !(kind >= 7 && matches!(rhs.kind(), ty::Uint(ty::UintTy::U32))) {
+            return None;
+        }
+    }
+    // wrapping_shl/shr inline a mask before the unchecked operation.
+    if let Some(mask) = mask {
+        let StatementKind::Assign(pre) = &mask.kind else {
+            return None;
+        };
+        let (tmp, Rvalue::BinaryOp(BinOp::BitAnd, pair)) = &**pre else {
+            return None;
+        };
+        source = slot(*tmp)?;
+        if kind < 7
+            || body.arg_count != 2
+            || source <= 2
+            || operand(&pair.0)?.0 != 2
+            || operand(&pair.1)? != (255, 127)
+        {
+            return None;
+        }
+    }
     let value = match &args.1 {
         Operand::Constant(c) if body.arg_count == 1 => {
             c.const_.try_to_scalar_int()?.to_bits_unchecked()
         }
-        rhs if body.arg_count == 2 && operand(rhs)?.0 == 2 => 0,
+        rhs if body.arg_count == 2 && operand(rhs)?.0 == source => 0,
         _ => return None,
     };
     let mut plan = vec![7, kind, body.arg_count as u32, 0, 0];
