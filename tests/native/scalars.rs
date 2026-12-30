@@ -10,6 +10,31 @@ fn main() {
             _ => state,
         };
         let y = state.rotate_right(i);
+        let expected = match i {
+            0 => Some(0),
+            1 | 3 => Some(u64::MAX),
+            5..=13 => Some(1 << 63),
+            _ => None,
+        };
+        assert_eq!(scalars::optional_constant(i), expected);
+        let valid = i & 1 == 0;
+        assert_eq!(
+            scalars::optional_sum(x, y, valid),
+            valid.then_some(x.wrapping_add(y))
+        );
+        let signed = x as i64;
+        assert_eq!(
+            scalars::optional_signed(signed),
+            (signed < 0).then_some(signed)
+        );
+        assert_eq!(
+            scalars::optional_index(x as usize, y as usize),
+            (x < y).then_some(x as usize)
+        );
+        assert_eq!(
+            scalars::optional_offset(x as isize),
+            (x != 0).then_some((x as isize).wrapping_sub(1))
+        );
         let (a, b) = (x as i32, y as i32);
         let (p, q) = (x as i64, y as i64);
         let input = [x as u32, y as u32, 0x7ffe0001];

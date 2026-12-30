@@ -124,6 +124,20 @@ target\coff-test.exe
 
 The test checks all 65,534 synthetic relocation records at the supported limit. It also checks rejection of 65,535 records and inconsistent cleanup descriptors.
 
+## Build the Strata GGUF helper (development version)
+
+The development back end adds direct Rust ABI returns for selected constructors of `Option<u64>`, `Option<i64>`, `Option<usize>` and `Option<isize>`. The [scalar tests](tests/native/scalars.rs) distinguish `Some(0)` from `None`. The development suite checks 151 functions per card. These additions are not in the 0.8.0 archive.
+
+After building the compiler, run the following in Command Prompt. Use an existing NVMe directory without spaces. The [runner](bench/strata.rs) reads the helper's Git tree from [Strata at 4b6a340d7](https://github.com/zapabob/Strata/tree/4b6a340d757d344969846df129b417b51636f44d/terminal/crates/strata-gguf-preflight). Your local clone must contain that tree. The checkout stays untouched.
+
+```bat
+set STRATA_REPO=C:\src\Strata
+set GPUIR_NVME_DIR=D:\GPUIR-temp
+strata-test.cmd
+```
+
+For each card, GPUIR compiles the original body of `scalar_bytes` into a separate Rust library with LLVM fallback disabled. Cargo builds the rest of the helper with the standard compiler. The runner compares 65,537 inputs with the original function, runs the helper's tests and checks that both executables give the same protocol 1 response for a small GGUF file. Look under the printed evidence directory for `sm_86\release\strata-gguf-preflight.exe` and `sm_120\release\strata-gguf-preflight.exe`. This test does not build the desktop application or the inference engine.
+
 ## Limits of direct generation
 
 - The general instruction path accepts up to four logical arguments, 32 basic blocks and 96 instructions per function. It shares seven temporary slots between values with disjoint lifetimes. Specialised paths have their own limits.

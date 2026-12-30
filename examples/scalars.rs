@@ -1,6 +1,48 @@
 #![no_std]
 
 #[inline(never)]
+pub fn optional_constant(index: u32) -> Option<u64> {
+    match index {
+        0 => Some(0),
+        1 | 3 => Some(u64::MAX),
+        5..=13 => Some(1 << 63),
+        _ => None,
+    }
+}
+#[inline(never)]
+pub fn optional_sum(x: u64, y: u64, valid: bool) -> Option<u64> {
+    if valid {
+        Some(x.wrapping_add(y))
+    } else {
+        None
+    }
+}
+#[inline(never)]
+pub fn optional_signed(x: i64) -> Option<i64> {
+    if x < 0 {
+        Some(x)
+    } else {
+        None
+    }
+}
+#[inline(never)]
+pub fn optional_index(x: usize, limit: usize) -> Option<usize> {
+    if x < limit {
+        Some(x)
+    } else {
+        None
+    }
+}
+#[inline(never)]
+pub fn optional_offset(x: isize) -> Option<isize> {
+    if x == 0 {
+        None
+    } else {
+        Some(x.wrapping_sub(1))
+    }
+}
+
+#[inline(never)]
 pub fn read(data: &[u32], index: usize, alt: u32) -> u32 {
     if index < data.len() {
         data[index]
