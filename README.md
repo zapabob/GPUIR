@@ -2,7 +2,7 @@
 
 **GPUIR uses an NVIDIA GPU to compile Rust for Windows x64.** The resulting library runs on the CPU. The experimental compiler back end works with a pinned version of rustc. A separate command-line tool lets you explore a small intermediate representation shared by C and Rust.
 
-[Download the source](https://github.com/zapabob/GPUIR/releases/tag/v0.7.0) · [Build a library](#build-a-library) · [Check both GPUs](#check-both-gpus) · [Explore the IR](#explore-the-ir)
+[Download the source](https://github.com/zapabob/GPUIR/releases/tag/v0.8.0) · [Build a library](#build-a-library) · [Check both GPUs](#check-both-gpus) · [Explore the IR](#explore-the-ir)
 
 ## What runs where
 
@@ -13,9 +13,9 @@
 | CUDA on the GPU | Selects x86-64 instructions, assigns temporary storage and lays out code and function symbols in parallel. |
 | CPU and GPU | rustc resolves panic symbols and source locations. CUDA generates the COFF headers, relocations and Win64 unwind tables. The host checks the layout and writes the object file. |
 
-Version 0.7.0 adds direct CUDA generation for selected calls, destructors, futures and aggregates. **Rust support is partial.** For instance, CUDA can generate the code that polls a future, but the application still polls it on the CPU. The [async example](examples/futures.rs) shows where the task suspends and which values it retains.
+Version 0.8.0 adds an optional CUDA executor for batches of Rust futures, task transfers between two different GPUs and wider support for 128-bit integer arithmetic. **Rust support is partial.** The [Win64 example](examples/futures.rs) runs on the CPU. The [device example](examples/device_future.rs) runs its polling loop on the GPU.
 
-## Run a batch of futures on CUDA (unreleased)
+## Run a batch of futures on CUDA
 
 After installing the pinned toolchain below, run `device-test.cmd` in Command Prompt on a machine with both test cards. This optional path generates a CUDA header alongside the Win64 library. The [example](examples/device_future.rs) takes two owned integers and performs arithmetic between zero, one or two suspension points.
 
@@ -81,7 +81,7 @@ Export requires a single concrete coroutine with one to three owned `u32` inputs
 
 You need Windows x64, Rustup, Visual Studio 2022 Build Tools with the x64 C++ tools and Windows SDK, and an NVIDIA GPU. We tested CUDA Toolkit 13.5 with an RTX 3080 and an RTX 5060 Ti. The build targets `sm_86` and `sm_120`. If Visual Studio is installed outside its usual directory, use an x64 Native Tools command prompt.
 
-Run the following in **Command Prompt** at the repository root. GPUIR uses private rustc interfaces. Keep the DLL and its clients on the same nightly, and rebuild the DLL and CUDA generator together when upgrading. This release uses generator protocol 4.
+Run the following in **Command Prompt** at the repository root. GPUIR uses private rustc interfaces. Keep the DLL and its clients on the same nightly, and rebuild the DLL and CUDA generator together when upgrading. Version 0.8.0 extends the instruction format. Rebuild both components before using the new operations.
 
 ```bat
 set "RUSTUP_HOME=%CD%\target\rustup"
@@ -104,7 +104,7 @@ With `GPUIR_GPU_ONLY=1`, every function in the library must use direct CUDA gene
 
 Run `dual-test.cmd` after installing the pinned toolchain. The [runner](bench/dual.rs) selects each card by UUID and checks the model and compute capability reported by CUDA. It requires both models listed above. Set `GPUIR_NVME_DIR` to your NVMe scratch directory to put the test libraries, executables and results under its `dual` subdirectory. The default is `target\dual`. Unlike the peer transfer test, the dual runner does not check the storage bus.
 
-On the development branch, **146 functions passed on each card**, counting the functions tested under both panic strategies once. All 15 generated COFF objects matched byte for byte, including their relocations and unwind records. The suite also checks that four unsupported crates fail to compile.
+For version 0.8.0, **146 functions passed on each card**, counting the functions tested under both panic strategies once. All 15 generated COFF objects matched byte for byte, including their relocations and unwind records. The suite also checks that four unsupported crates fail to compile.
 
 | Area | What the tests cover |
 | --- | --- |
@@ -195,4 +195,4 @@ call cargo-hybrid.cmd run --release --offline --locked --manifest-path tests\mix
 
 The [published measurements](bench/results/v0.6.0.csv) are from **v0.6.0**. They measure CPU execution of the [example workload](bench/runtime.rs), excluding compilation and process start-up. On a Ryzen 5 5500F, the median for one million calls each to `mix` and `combined` was 19.28 ms for code generated on an RTX 5060 Ti, 23.89 ms with update composition disabled and 21.11 ms for LLVM.
 
-The [harness](bench/native.rs) rotated the running order and collected 24 samples per configuration. All 72 checksums agreed. The result depends on combining two updates to the same exclusive reference. It does not establish a general speed advantage over LLVM or measure v0.7.0. Run `native-test.cmd` to repeat the comparison.
+The [harness](bench/native.rs) rotated the running order and collected 24 samples per configuration. All 72 checksums agreed. The result depends on combining two updates to the same exclusive reference. It does not establish a general speed advantage over LLVM or measure v0.8.0. Run `native-test.cmd` to repeat the comparison.
