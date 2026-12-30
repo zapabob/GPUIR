@@ -1,0 +1,10 @@
+[package]
+name = "gpuir"
+version = "0.6.0"
+edition = "2021"
+publish = false
+autoexamples = false
+
+[lints.rust]
+unsafe_code = "forbid"
+missing_docs = "deny"

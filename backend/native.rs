@@ -1,0 +1,402 @@
+//! Prove leaf loop recurrences before requesting stackless code from CUDA.
+//! An unrecognised operand, edge, or side effect leaves the whole function to gpucc.
+use crate::graph::{Block, Exit, Graph, Ty};
+use std::collections::BTreeMap;
+use std::io::{Read, Write};
+use std::path::Path;
+use std::process::{Command, Stdio};
+
+pub type Plan = [u32; 5];
+pub type Batch = Vec<(String, Plan)>;
+type Plans = BTreeMap<String, Plan>;
+
+// Compose the effects of a chain of total, non-escaping updates of one exclusive
+// reference. The original entry points remain available to external callers.
+pub fn compose(g: &Graph, known: &Plans) -> Option<Plan> {
+    use Ty::*;
+    if g.locals.get(..=g.params)? != [U32, Exclusive, Shared, U32] || g.checked() {
+        return None;
+    }
+    let mut result = [2, 0u32, 0, 0, 0];
+    let mut block = 0;
+    let mut last = false;
+    for _ in 0..g.blocks.len() {
+        let b = g.blocks.get(block)?;
+        if !b.assignments.is_empty() {
+            return None;
+        }
+        match &b.exit {
+            Exit::Return if last => return Some(result),
+            Exit::Call {
+                symbol,
+                inputs,
+                destination,
+                next,
+            } => {
+                let p = known.get(symbol)?;
+                if !((p[0] == 1 && inputs == &["v1", "v3"])
+                    || (p[0] == 2 && inputs == &["v1", "v2", "v3"]))
+                {
+                    return None;
+                }
+                let id = destination.strip_prefix('v')?.parse::<usize>().ok()?;
+                if id != 0 && (id <= g.params || g.locals.get(id) != Some(&U32)) {
+                    return None;
+                }
+                for i in 1..4 {
+                    result[i] = result[i].wrapping_add(p[i]);
+                }
+                last = id == 0;
+                block = *next;
+            }
+            _ => return None,
+        }
+    }
+    None
+}
+
+fn condition(op: &str) -> Option<u32> {
+    Some(match op {
+        "<" => 2,
+        ">=" => 3,
+        "==" => 4,
+        "!=" => 5,
+        "<=" => 6,
+        ">" => 7,
+        _ => return None,
+    })
+}
+
+// This pinned Rust ABI returns the discriminant in EAX and payload in EDX.
+pub fn enum_plan(g: &Graph) -> Option<Plan> {
+    use Ty::*;
+    if !matches!(g.locals.get(..=g.params)?, [SomePayload | Result, U32, U32])
+        || g.blocks.len() != 4
+        || g.locals.iter().skip(3).any(|t| !matches!(t, U32 | Bool))
+    {
+        return None;
+    }
+    let mut s = State::default();
+    s.0.insert("v1", Value::Lin(X));
+    s.0.insert("v2", Value::Lin(Y));
+    let (Value::Op(X, cmp, Y), yes, no) = s.branch(g.blocks.first()?)? else {
+        return None;
+    };
+    let arm = |idx: usize| {
+        let block = g.blocks.get(idx)?;
+        let end = g.blocks.get(jump(block)?)?;
+        if !matches!(end.exit, Exit::Return) || !end.assignments.is_empty() {
+            return None;
+        }
+        let mut state = s.clone();
+        let mut tag = None;
+        for (dst, expr) in &block.assignments {
+            if dst == "failure[1]" {
+                tag = Some(match expr.as_str() {
+                    "0" => 0,
+                    "1" => 1,
+                    _ => return None,
+                });
+            } else {
+                let mut parts = expr.split_ascii_whitespace();
+                let x = state.lin(parts.next()?)?;
+                let val = if let Some(op) = parts.next() {
+                    let y = state.lin(parts.next()?)?;
+                    if parts.next().is_some() || x != X || y != Y {
+                        return None;
+                    }
+                    match op {
+                        "-" => [1, u32::MAX, 0, 0, 0],
+                        "+" => [1, 1, 0, 0, 0],
+                        _ => return None,
+                    }
+                } else {
+                    x
+                };
+                dst.strip_prefix('v')?.parse::<usize>().ok()?;
+                state.0.insert(dst, Value::Lin(val));
+            }
+        }
+        Some(
+            tag? | match state.lin("v0")? {
+                ZERO => 0,
+                X => 2,
+                Y => 4,
+                [1, u32::MAX, 0, 0, 0] => 6,
+                [1, 1, 0, 0, 0] => 8,
+                _ => return None,
+            },
+        )
+    };
+    Some([4, arm(yes)?, arm(no)?, condition(cmp)?, 0])
+}
+type Linear = [u32; 5];
+const X: Linear = [1, 0, 0, 0, 0];
+const Y: Linear = [0, 1, 0, 0, 0];
+const I: Linear = [0, 0, 1, 0, 0];
+const N: Linear = [0, 0, 0, 1, 0];
+const ZERO: Linear = [0; 5];
+
+#[derive(Clone, Copy, PartialEq)]
+enum Value<'a> {
+    Lin(Linear),
+    Op(Linear, &'a str, Linear),
+}
+#[derive(Clone, Default)]
+struct State<'a>(BTreeMap<&'a str, Value<'a>>);
+impl<'a> State<'a> {
+    fn get(&self, s: &str) -> Option<Value<'a>> {
+        if let Some(v) = self.0.get(s) {
+            return Some(*v);
+        }
+        Some(Value::Lin([0, 0, 0, 0, s.strip_suffix('u')?.parse().ok()?]))
+    }
+    fn lin(&self, s: &str) -> Option<Linear> {
+        if let Value::Lin(v) = self.get(s)? {
+            Some(v)
+        } else {
+            None
+        }
+    }
+    fn run(&mut self, block: &'a Block) -> Option<()> {
+        for (dst, expr) in &block.assignments {
+            if dst != "(*v1)" && dst != "(*v2)" {
+                dst.strip_prefix('v')?.parse::<usize>().ok()?;
+            }
+            let mut words = expr.split_ascii_whitespace();
+            let first = words.next()?;
+            let val = if let Some(op) = words.next() {
+                let a = self.lin(first)?;
+                let b = self.lin(words.next()?)?;
+                if words.next().is_some() {
+                    return None;
+                }
+                match op {
+                    "+" => Value::Lin(std::array::from_fn(|k| a[k].wrapping_add(b[k]))),
+                    "-" => Value::Lin(std::array::from_fn(|k| a[k].wrapping_sub(b[k]))),
+                    "*" if b[..4] == ZERO[..4] => Value::Lin(a.map(|x| x.wrapping_mul(b[4]))),
+                    "*" if a[..4] == ZERO[..4] => Value::Lin(b.map(|x| x.wrapping_mul(a[4]))),
+                    _ => Value::Op(a, op, b),
+                }
+            } else {
+                self.get(first)?
+            };
+            self.0.insert(dst, val);
+        }
+        Some(())
+    }
+    fn branch(&mut self, block: &'a Block) -> Option<(Value<'a>, usize, usize)> {
+        self.run(block)?;
+        let Exit::Switch(test, cases, yes) = &block.exit else {
+            return None;
+        };
+        let [(0, no)] = cases[..] else { return None };
+        Some((self.get(test)?, *yes, no))
+    }
+}
+fn jump(b: &Block) -> Option<usize> {
+    if let Exit::Jump(i) = b.exit {
+        Some(i)
+    } else {
+        None
+    }
+}
+
+pub fn plan(g: &Graph) -> Option<Plan> {
+    use Ty::*;
+    if !g.checked()
+        && g.params == 2
+        && g.locals.get(..3)? == [U32, U32, U32]
+        && g.locals
+            .iter()
+            .skip(3)
+            .all(|t| matches!(t, U32 | Exclusive | Shared))
+        && g.blocks.len() == 1
+        && matches!(g.blocks[0].exit, Exit::Return)
+    {
+        let mut s = State::default();
+        s.0.insert("v1", Value::Lin(X));
+        s.0.insert("v2", Value::Lin(Y));
+        s.run(&g.blocks[0])?;
+        let [a, b, 0, 0, c] = s.lin("v0")? else {
+            return None;
+        };
+        return Some([5, a, b, c, 0]);
+    }
+    if g.checked()
+        || g.locals
+            .iter()
+            .skip(g.params + 1)
+            .any(|t| !matches!(t, U32 | Bool | SomePayload))
+    {
+        return None;
+    }
+    let b = &g.blocks;
+    let entry = b.first()?;
+    let head = jump(entry)?;
+    let mut state = State::default();
+    state.0.insert("(*v1)", Value::Lin(X));
+    state.0.insert("(*v2)", Value::Lin(Y));
+    let args = g.locals.get(..=g.params)?;
+    let counter = if g.params == 2 { "v2" } else { "v3" };
+    state.0.insert(counter, Value::Lin(N));
+    if matches!(args, [U32, Exclusive, U32] | [U32, Exclusive, Shared, U32]) && b.len() == 4 {
+        let [(idx, init)] = entry.assignments.as_slice() else {
+            return None;
+        };
+        if init != "0u" || idx.strip_prefix('v')?.parse::<usize>().ok()? <= g.params {
+            return None;
+        }
+        state.0.insert(idx, Value::Lin(I));
+        let (cond, body, end) = state.branch(b.get(head)?)?;
+        if !matches!(cond, Value::Op(N, ">", I) | Value::Op(I, "<", N))
+            || state.lin("(*v1)")? != X
+            || state.lin("(*v2)")? != Y
+            || state.lin(counter)? != N
+            || state.lin(idx)? != I
+        {
+            return None;
+        }
+        let mut done = state.clone();
+        done.run(b.get(end)?)?;
+        if !matches!(b[end].exit, Exit::Return) || done.lin("v0")? != X || done.lin("(*v1)")? != X {
+            return None;
+        }
+        state.run(b.get(body)?)?;
+        let [1, step, slope, 0, bias] = state.lin("(*v1)")? else {
+            return None;
+        };
+        if jump(&b[body])? != head
+            || state.lin(idx)? != [0, 0, 1, 0, 1]
+            || state.lin(counter)? != N
+            || state.lin("(*v2)")? != Y
+            || (g.params == 2 && step != 0)
+        {
+            return None;
+        }
+        return Some([g.params as u32 - 1, slope, step, bias, 0]);
+    }
+    if args != [U32, Exclusive, Exclusive, U32] || b.len() != 7 || !entry.assignments.is_empty() {
+        return None;
+    }
+    let (count, body, end) = state.branch(b.get(head)?)?;
+    if count != Value::Lin(N)
+        || state.lin("(*v1)")? != X
+        || state.lin("(*v2)")? != Y
+        || state.lin(counter)? != N
+    {
+        return None;
+    }
+    let mut done = state.clone();
+    done.run(b.get(end)?)?;
+    if !matches!(b[end].exit, Exit::Return) || done.lin("(*v1)")? != X || done.lin("(*v2)")? != Y {
+        return None;
+    }
+    let op = match done.get("v0")? {
+        Value::Op(X, "^", Y) | Value::Op(Y, "^", X) => 0x31,
+        Value::Op(X, "|", Y) | Value::Op(Y, "|", X) => 0x09,
+        Value::Op(X, "&", Y) | Value::Op(Y, "&", X) => 0x21,
+        Value::Lin([1, 1, 0, 0, 0]) => 0x01,
+        _ => return None,
+    };
+    let (cond, yes, no) = state.branch(b.get(body)?)?;
+    let Value::Op(X, cmp, Y) = cond else {
+        return None;
+    };
+    let cc = condition(cmp)?;
+    let tail = jump(b.get(yes)?)?;
+    if jump(b.get(no)?)? != tail || jump(b.get(tail)?)? != head {
+        return None;
+    }
+    let mut other = state.clone();
+    state.run(&b[yes])?;
+    state.run(&b[tail])?;
+    other.run(&b[no])?;
+    other.run(&b[tail])?;
+    for path in [&state, &other] {
+        if path.lin(counter)? != [0, 0, 0, 1, u32::MAX] {
+            return None;
+        }
+    }
+    let [1, a, 0, 0, 0] = state.lin("(*v1)")? else {
+        return None;
+    };
+    let [1, k, 0, 0, 0] = other.lin("(*v2)")? else {
+        return None;
+    };
+    if state.lin("(*v2)")? != Y || other.lin("(*v1)")? != X {
+        return None;
+    }
+    Some([3, a, k, cc, op])
+}
+
+// Only leaf code is emitted here. One read-only executable .text, no relocations.
+pub fn compile(batch: &Batch, path: &Path) -> std::io::Result<()> {
+    use std::io::Error;
+    let exe = std::env::var_os("GPUIR_NATIVE").ok_or(Error::other("missing CUDA generator"))?;
+    if !Path::new(&exe).is_absolute() || batch.is_empty() || batch.len() > 65535 {
+        return Err(Error::other("invalid native batch"));
+    }
+    let mut child = Command::new(exe)
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .spawn()?;
+    let mut input = child.stdin.take().ok_or(Error::other("CUDA stdin"))?;
+    input.write_all(&(batch.len() as u32).to_le_bytes())?;
+    for (_, p) in batch {
+        for v in p {
+            input.write_all(&v.to_le_bytes())?;
+        }
+    }
+    drop(input);
+    let output = child.wait_with_output()?;
+    if !output.status.success() {
+        return Err(Error::other("CUDA generation failed"));
+    }
+    let mut data = output.stdout.as_slice();
+    let mut text = Vec::new();
+    let mut symbols = Vec::new();
+    let mut strings = vec![0u8; 4];
+    for (name, _) in batch {
+        let mut size = [0; 4];
+        data.read_exact(&mut size)?;
+        let len = u32::from_le_bytes(size) as usize;
+        if !(1..=192).contains(&len) || data.get(len - 1) != Some(&0xc3) {
+            return Err(Error::other("invalid CUDA leaf"));
+        }
+        if name.len() <= 8 {
+            let mut short = [0u8; 8];
+            short[..name.len()].copy_from_slice(name.as_bytes());
+            symbols.extend(short);
+        } else {
+            symbols.extend([0u8; 4]);
+            symbols.extend((strings.len() as u32).to_le_bytes());
+            strings.extend(name.bytes());
+            strings.push(0);
+        }
+        symbols.extend((text.len() as u32).to_le_bytes());
+        symbols.extend([1, 0, 0x20, 0, 2, 0]);
+        text.extend_from_slice(&data[..len]);
+        text.resize(text.len().next_multiple_of(16), 0xcc);
+        data = &data[len..];
+    }
+    if !data.is_empty() {
+        return Err(Error::other("extra CUDA data"));
+    }
+    let mut header = [0u8; 64];
+    header[..4].copy_from_slice(&[0x64, 0x86, 1, 0]);
+    header[8..12].copy_from_slice(&(64 + text.len() as u32).to_le_bytes());
+    header[12..16].copy_from_slice(&(batch.len() as u32).to_le_bytes());
+    header[20..25].copy_from_slice(b".text");
+    header[36..40].copy_from_slice(&(text.len() as u32).to_le_bytes());
+    header[40] = 64;
+    header[56..60].copy_from_slice(&0x60500020u32.to_le_bytes());
+    let size = strings.len() as u32;
+    strings[..4].copy_from_slice(&size.to_le_bytes());
+    let mut out = std::fs::File::create_new(path)?;
+    for part in [&header[..], &text, &symbols, &strings] {
+        out.write_all(part)?;
+    }
+    eprintln!("GPUIR CUDA leaves={}", batch.len());
+    Ok(())
+}
