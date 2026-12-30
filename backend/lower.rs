@@ -235,11 +235,13 @@ pub fn unit(tcx: TyCtxt<'_>) -> Result<crate::bridge::Unit, String> {
                 && (matches!(abi.ret.mode, PassMode::Direct(_))
                     || (sig.abi() == ExternAbi::Rust
                         && matches!(abi.ret.mode, PassMode::Pair(..))
-                        && crate::scalar::option_word(tcx, body.return_ty())))
+                        && crate::scalar::tagged_word(tcx, body.return_ty())))
                 && abi.args.iter().enumerate().all(|(i, a)| {
                     matches!(a.mode, PassMode::Direct(_))
                         || (matches!(a.mode, PassMode::Pair(..))
-                            && crate::scalar::pair(body, i + 1))
+                            && (crate::scalar::pair(body, i + 1)
+                                || (sig.abi() == ExternAbi::Rust
+                                    && crate::scalar::tagged_word(tcx, a.layout.ty))))
                 })
             {
                 // Preserve the closed-form reduction and register-resident loop

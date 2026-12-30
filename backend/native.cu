@@ -229,7 +229,7 @@ int main() {
         for (unsigned i=0;i<p.a;i++) {
             const unsigned* s=words.data()+p.op+i*8;
             unsigned op=s[0]&255;
-            if ((s[0]&0xffff)>0x10ff || op>49 || (op==29 && s[6]>8)) return 1;
+            if ((s[0]&0xffff)>0x10ff || op>50 || (op==29 && s[6]>8)) return 1;
             if ((op==38 && (s[6]>4 || s[7]>0xfffffff)) || (op==39 && s[6]>3)) return 1;
             if ((op==40 || op==42 || op==43 || op==48) && (s[6]>4 || s[7]>=n)) return 1;
             if (op>=41 && op<=44 && s[6]>=3) return 1;

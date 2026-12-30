@@ -193,6 +193,8 @@ __device__ void scalar(Plan p,const unsigned* stream) {
                 if (op==23) store_slot(d,0);
                 continue;
             }
+            // An invalid discriminant must never fall through to a neighbouring arm.
+            if (op==50) {emit(0x0f,0x0b);continue;}
             if (op==22 || op==46 || op==49) {
                 // Rust scalar pairs use RAX:RDX. Poll<u32> only needs EAX:EDX.
                 if (op==49) {load_slot(s[3],1,s+6);emit(0x48,0x89,0xca);}

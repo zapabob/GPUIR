@@ -162,3 +162,53 @@ pub fn choose<T: Copy + PartialOrd>(x: T, y: T) -> T {
 pub fn minimum(x: i64, y: i64) -> i64 {
     choose(x, y)
 }
+#[inline(never)]
+pub fn word_result(x: u64, y: i64, valid: bool) -> Result<u64, i64> {
+    if valid {
+        Ok(x.wrapping_add(1))
+    } else {
+        Err(y.wrapping_sub(1))
+    }
+}
+#[inline(never)]
+pub fn result_constant(x: u32) -> Result<usize, isize> {
+    match x {
+        0 => Ok(0),
+        1 => Err(0),
+        2 => Ok(usize::MAX),
+        _ => Err(isize::MIN),
+    }
+}
+#[inline(never)]
+pub fn result_map(x: Result<u64, i64>, delta: u64) -> Result<u64, i64> {
+    match x {
+        Ok(n) => Ok(n.wrapping_add(delta)),
+        Err(e) => Err(e),
+    }
+}
+#[inline(never)]
+pub fn result_or(x: Result<u64, i64>, fallback: u64) -> u64 {
+    match x {
+        Ok(n) => n,
+        Err(_) => fallback,
+    }
+}
+#[inline(never)]
+pub fn optional_or(x: Option<u64>, fallback: u64) -> u64 {
+    match x {
+        Some(n) => n,
+        None => fallback,
+    }
+}
+#[inline(never)]
+pub fn result_to_option(x: Result<u64, i64>) -> Option<u64> {
+    x.ok()
+}
+#[inline(never)]
+pub fn result_try(x: Result<u64, i64>, y: Result<u64, i64>, z: u64) -> Result<u64, i64> {
+    Ok(x?.wrapping_add(y?).wrapping_add(z))
+}
+#[inline(never)]
+pub fn optional_try(x: Option<u64>, y: Option<u64>, z: Option<u64>) -> Option<u64> {
+    Some(x?.wrapping_add(y?).wrapping_add(z?))
+}

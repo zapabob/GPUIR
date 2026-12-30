@@ -18,6 +18,46 @@ fn main() {
         };
         assert_eq!(scalars::optional_constant(i), expected);
         let valid = i & 1 == 0;
+        let result = if valid { Ok(x) } else { Err(y as i64) };
+        assert_eq!(
+            scalars::word_result(x, y as i64, valid),
+            result
+                .map(|n| n.wrapping_add(1))
+                .map_err(|e| e.wrapping_sub(1))
+        );
+        assert_eq!(
+            scalars::result_constant(i),
+            match i {
+                0 => Ok(0),
+                1 => Err(0),
+                2 => Ok(usize::MAX),
+                _ => Err(isize::MIN),
+            }
+        );
+        assert_eq!(
+            scalars::result_map(result, y),
+            result.map(|n| n.wrapping_add(y))
+        );
+        assert_eq!(scalars::result_or(result, y), result.unwrap_or(y));
+        assert_eq!(
+            scalars::optional_or(result.ok(), y),
+            result.ok().unwrap_or(y)
+        );
+        assert_eq!(scalars::result_to_option(result), result.ok());
+        let second = if i & 2 == 0 { Ok(y) } else { Err(!x as i64) };
+        let third = (i & 4 == 0).then_some(state);
+        assert_eq!(
+            scalars::result_try(result, second, state),
+            result.and_then(|a| second.map(|b| a.wrapping_add(b).wrapping_add(state)))
+        );
+        assert_eq!(
+            scalars::optional_try(result.ok(), second.ok(), third),
+            result
+                .ok()
+                .zip(second.ok())
+                .zip(third)
+                .map(|((a, b), c)| a.wrapping_add(b).wrapping_add(c))
+        );
         assert_eq!(
             scalars::optional_sum(x, y, valid),
             valid.then_some(x.wrapping_add(y))

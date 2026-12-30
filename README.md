@@ -126,7 +126,9 @@ The test checks all 65,534 synthetic relocation records at the supported limit. 
 
 ## Build the Strata GGUF helper (development version)
 
-The development back end adds direct Rust ABI returns for selected constructors of `Option<u64>`, `Option<i64>`, `Option<usize>` and `Option<isize>`. The [scalar tests](tests/native/scalars.rs) distinguish `Some(0)` from `None`. The development suite checks 151 functions per card. These additions are not in the 0.8.0 archive.
+The development back end accepts `Option<T>` and `Result<T, E>` as arguments and return values when each payload is a 64-bit integer (`u64`, `i64`, `usize` or `isize`) and the pinned Rust ABI passes the enum as a pair. CUDA generates the code for constructors, pattern matching and the inlined `?` paths in the [examples](examples/scalars.rs). The [scalar tests](tests/native/scalars.rs) distinguish `Ok(0)` from `Err(0)`, check which error is returned first and exercise a third optional argument on the stack. Arbitrary error conversions and wider payloads remain outside this path.
+
+The development suite checks 159 distinct functions per card, counting each panic strategy only once. These additions are not in the 0.8.0 archive.
 
 After building the compiler, run the following in Command Prompt. Use an existing NVMe directory without spaces. The [runner](bench/strata.rs) reads the helper's Git tree from [Strata at 4b6a340d7](https://github.com/zapabob/Strata/tree/4b6a340d757d344969846df129b417b51636f44d/terminal/crates/strata-gguf-preflight). Your local clone must contain that tree. The checkout stays untouched.
 

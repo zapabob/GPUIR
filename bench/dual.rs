@@ -20,7 +20,7 @@ fn check(dir: &Path, uuid: &str, name: &str, arch: &str) -> Result<()> {
     for (case, test, count) in [
         ("kernels", "backend", 5),
         ("recurrences", "recurrences", 5),
-        ("scalars", "scalars", 21),
+        ("scalars", "scalars", 29),
         ("records", "records", 5),
         ("layout", "layout", 3),
         ("features", "features", 12),
@@ -33,6 +33,7 @@ fn check(dir: &Path, uuid: &str, name: &str, arch: &str) -> Result<()> {
         ("futures", "futures", 8),
         ("aggregates", "aggregates", 20),
         ("unsupported_aggregate", "", 0),
+        ("unsupported_result", "", 0),
         ("guards_abort", "guards", 6),
         ("unsupported_future", "", 0),
         ("unsupported_drop", "", 0),
@@ -75,15 +76,17 @@ fn check(dir: &Path, uuid: &str, name: &str, arch: &str) -> Result<()> {
         fs::write(dir.join(format!("{case}.log")), &log)?;
         if count == 0 {
             if result.status.success()
-                || !log.contains(if case == "unsupported_aggregate" {
-                    "unsupported aggregate ABI or MIR"
-                } else if case == "unsupported_future" {
-                    "unsupported poll layout"
-                } else if case == "unsupported_drop" {
-                    "unsupported destructor body"
-                } else {
-                    "unsupported type u128"
-                })
+                || !log.contains(
+                    if matches!(case, "unsupported_aggregate" | "unsupported_result") {
+                        "unsupported aggregate ABI or MIR"
+                    } else if case == "unsupported_future" {
+                        "unsupported poll layout"
+                    } else if case == "unsupported_drop" {
+                        "unsupported destructor body"
+                    } else {
+                        "unsupported type u128"
+                    },
+                )
                 || log.contains("LLVM fallback")
                 || lib.exists()
             {

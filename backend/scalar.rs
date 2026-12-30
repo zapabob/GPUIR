@@ -533,25 +533,40 @@ fn wide_leaf(body: &Body<'_>, bb: &BasicBlockData<'_>) -> Option<Vec<u32>> {
     Some(plan)
 }
 
-pub fn option_word<'tcx>(tcx: TyCtxt<'tcx>, t: ty::Ty<'tcx>) -> bool {
-    matches!(t.kind(), ty::Adt(def,args)
-        if tcx.is_diagnostic_item(rustc_span::sym::Option,def.did())
-        && matches!(args.type_at(0).kind(),
+pub fn tagged_word<'tcx>(tcx: TyCtxt<'tcx>, t: ty::Ty<'tcx>) -> bool {
+    let ty::Adt(def, args) = t.kind() else {
+        return false;
+    };
+    let word = |i| {
+        matches!(
+            args.type_at(i).kind(),
             ty::Uint(ty::UintTy::U64 | ty::UintTy::Usize)
-            | ty::Int(ty::IntTy::I64 | ty::IntTy::Isize)))
+                | ty::Int(ty::IntTy::I64 | ty::IntTy::Isize)
+        )
+    };
+    (tcx.is_diagnostic_item(rustc_span::sym::Option, def.did()) && word(0))
+        || (tcx.is_diagnostic_item(rustc_span::sym::Result, def.did()) && word(0) && word(1))
+}
+
+// The residual of Result<T, E> has only one inhabited variant, Err(E).
+// In a local it needs just the payload. Its discriminant is always one.
+fn residual<'tcx>(tcx: TyCtxt<'tcx>, t: ty::Ty<'tcx>) -> bool {
+    matches!(t.kind(),ty::Adt(def,args)
+        if tcx.is_diagnostic_item(rustc_span::sym::Result,def.did())
+        && args.type_at(0).is_never() && matches!(flags(args.type_at(1)), Some(0x100 | 0x300)))
 }
 
 // Folded enum constants may leave the payload of None uninitialised.
 // Inspect only the active variant, never the raw allocation.
-fn option_constant<'tcx>(tcx: TyCtxt<'tcx>, c: &ConstOperand<'tcx>) -> Option<(u64, u64)> {
+fn tagged_constant<'tcx>(tcx: TyCtxt<'tcx>, c: &ConstOperand<'tcx>) -> Option<(u64, u64)> {
     let Const::Val(val, t) = c.const_ else {
         return None;
     };
     let parts = tcx.try_destructure_mir_constant_for_user_output(val, t)?;
     match (parts.variant?.index(), parts.fields) {
         (0, []) => Some((0, 0)),
-        (1, [(x, _)]) => Some((
-            1,
+        (v @ 0..=1, [(x, _)]) => Some((
+            v as u64,
             x.try_to_scalar_int()?.to_bits_unchecked().try_into().ok()?,
         )),
         _ => None,
@@ -599,7 +614,13 @@ fn translate<'tcx>(
     // Reserve slots 60..63 for the second components of ABI pairs.
     let paired = (1..=body.arg_count).any(|i| pair(body, i));
     let mut locals = body.local_decls.len() as u32;
-    let option_tag = if depth == 0 && option_word(tcx, body.return_ty()) {
+    let tagged_arg = |i: usize| {
+        depth == 0
+            && i > 0
+            && i <= body.arg_count
+            && tagged_word(tcx, body.local_decls[Local::from_usize(i)].ty)
+    };
+    let return_tag = if depth == 0 && tagged_word(tcx, body.return_ty()) {
         // Local 0 carries the payload. Reserve a second virtual local for RAX.
         locals = locals.max(5);
         let tag = locals;
@@ -609,11 +630,36 @@ fn translate<'tcx>(
         None
     };
     let mut overflow = [None; 63];
+    let mut flow = [None; 64];
     let mut guards = Vec::new();
     let mut aliases = [false; 64];
     for (i, decl) in body.local_decls.iter().enumerate() {
-        if (dropping || option_tag.is_some()) && i == 0 {
+        if ((dropping || return_tag.is_some()) && i == 0) || tagged_arg(i) {
             continue;
+        }
+        if i > body.arg_count && residual(tcx, decl.ty) {
+            continue;
+        }
+        if let ty::Adt(def, args) = decl.ty.kind() {
+            if i > body.arg_count
+                && def.is_enum()
+                && def.variants().len() == 2
+                && tcx.lang_items().cf_continue_variant()
+                    == Some(def.variants().iter().next()?.def_id)
+            {
+                let br = args.type_at(0);
+                if locals >= 60
+                    || !matches!(flags(args.type_at(1)), Some(0x100 | 0x300))
+                    || !(residual(tcx, br)
+                        || matches!(br.kind(),ty::Adt(d,a)
+                    if tcx.is_diagnostic_item(rustc_span::sym::Option,d.did()) && a.type_at(0).is_never()))
+                {
+                    return None;
+                }
+                flow[i] = Some(locals);
+                locals += 1;
+                continue;
+            }
         }
         if dropping && i > 1 && decl.ty.is_ref() {
             aliases[i] = true;
@@ -677,7 +723,17 @@ fn translate<'tcx>(
     let place = |p: Place<'tcx>| {
         let i = p.local.index();
         match p.projection[..] {
-            [] => Some(i as u32),
+            [] if !tagged_arg(i) && flow[i].is_none() => Some(i as u32),
+            [ProjectionElem::Downcast(_, _), ProjectionElem::Field(f, _)]
+                if flow[i].is_some() && f.index() == 0 =>
+            {
+                Some(i as u32)
+            }
+            [ProjectionElem::Downcast(_, _), ProjectionElem::Field(f, _)]
+                if tagged_arg(i) && f.index() == 0 =>
+            {
+                Some(64 - i as u32)
+            }
             [ProjectionElem::Field(f, _)] if overflow[i].is_some() => {
                 if f.index() == 0 {
                     Some(i as u32)
@@ -745,7 +801,7 @@ fn translate<'tcx>(
             params |= 1 << (8 + incoming.len());
         }
         incoming.push(i as u32);
-        if pair(body, i) {
+        if pair(body, i) || tagged_arg(i) {
             incoming.push(64 - i as u32);
         }
     }
@@ -797,7 +853,7 @@ fn translate<'tcx>(
         }
         let mut refs = [None; 63];
         for stmt in &bb.statements {
-            if let Some(tag) = option_tag {
+            if let Some(tag) = return_tag {
                 match &stmt.kind {
                     StatementKind::Assign(a) if a.0.local == RETURN_PLACE => {
                         if a.0.as_local() != Some(RETURN_PLACE) {
@@ -805,8 +861,16 @@ fn translate<'tcx>(
                         }
                         let (variant, payload) = match &a.1 {
                             Rvalue::Use(Operand::Constant(c), _) => {
-                                let (v, bits) = option_constant(tcx, c)?;
+                                let (v, bits) = tagged_constant(tcx, c)?;
                                 (v, (255, bits))
+                            }
+                            Rvalue::Use(Operand::Copy(p) | Operand::Move(p), _)
+                                if p.as_local().is_some() && tagged_arg(p.local.index()) =>
+                            {
+                                let src = p.local.index() as u32;
+                                emit(257, 0, (64 - src, 0), zero);
+                                emit(257, tag, (src, 0), zero);
+                                continue;
                             }
                             Rvalue::Aggregate(k, fields) => {
                                 let AggregateKind::Adt(_, v, ..) = **k else {
@@ -814,7 +878,7 @@ fn translate<'tcx>(
                                 };
                                 match (v.index(), fields.raw.as_slice()) {
                                     (0, []) => (0, zero),
-                                    (1, [v]) => (1, value(v)?),
+                                    (n @ 0..=1, [v]) => (n as u64, value(v)?),
                                     _ => return None,
                                 }
                             }
@@ -837,6 +901,11 @@ fn translate<'tcx>(
             }
             let pair = match &stmt.kind {
                 StatementKind::Assign(pair) => pair,
+                StatementKind::Intrinsic(intrinsic)
+                    if matches!(**intrinsic, NonDivergingIntrinsic::Assume(_)) =>
+                {
+                    continue
+                }
                 StatementKind::StorageLive(_)
                 | StatementKind::StorageDead(_)
                 | StatementKind::Nop => continue,
@@ -883,8 +952,47 @@ fn translate<'tcx>(
                     continue;
                 }
             }
+            if let Some(tag) = flow[pair.0.local.index()] {
+                pair.0.as_local()?;
+                let Rvalue::Aggregate(kind, fields) = &pair.1 else {
+                    return None;
+                };
+                let AggregateKind::Adt(_, v, ..) = **kind else {
+                    return None;
+                };
+                let [x] = fields.raw.as_slice() else {
+                    return None;
+                };
+                emit(257, pair.0.local.index() as u32, value(x)?, zero);
+                emit(257, tag, (255, v.index() as u64), zero);
+                continue;
+            }
             let d = place(pair.0)?;
+            if residual(tcx, pair.0.ty(&body.local_decls, tcx).ty) {
+                let x = match &pair.1 {
+                    Rvalue::Aggregate(_, fields) if fields.len() == 1 => &fields.raw[0],
+                    Rvalue::Use(x, _) => x,
+                    _ => return None,
+                };
+                emit(257, d, value(x)?, zero);
+                continue;
+            }
             match &pair.1 {
+                Rvalue::Discriminant(p)
+                    if p.as_local().is_some() && residual(tcx, body.local_decls[p.local].ty) =>
+                {
+                    emit(257, d, (255, 1), zero);
+                }
+                Rvalue::Discriminant(p)
+                    if p.as_local().is_some() && flow[p.local.index()].is_some() =>
+                {
+                    emit(257, d, (flow[p.local.index()]?, 0), zero);
+                }
+                Rvalue::Discriminant(p)
+                    if p.as_local().is_some() && tagged_arg(p.local.index()) =>
+                {
+                    emit(257, d, (p.local.index() as u32, 0), zero);
+                }
                 Rvalue::UnaryOp(UnOp::PtrMetadata, Operand::Copy(p) | Operand::Move(p))
                     if pair_component(body, *p) =>
                 {
@@ -989,7 +1097,7 @@ fn translate<'tcx>(
             protected = true;
             needs_handler = true;
         }
-        if option_tag.is_some()
+        if return_tag.is_some()
             && matches!(&bb.terminator.kind,TerminatorKind::Call{destination,..} if destination.local==RETURN_PLACE)
         {
             return None;
@@ -1315,12 +1423,13 @@ fn translate<'tcx>(
             }
             TerminatorKind::Goto { target, .. } => emit(20, target.index() as u32, zero, zero),
             TerminatorKind::Return => {
-                if let Some(tag) = option_tag {
+                if let Some(tag) = return_tag {
                     emit(49, 0, (tag, 0), (0, 0));
                 } else {
                     emit(22 | flags(body.return_ty())?, 0, (0, 0), zero)
                 }
             }
+            TerminatorKind::Unreachable => emit(50, 0, zero, zero),
             TerminatorKind::SwitchInt { discr, targets } => {
                 for (n, to) in targets.iter() {
                     emit(
