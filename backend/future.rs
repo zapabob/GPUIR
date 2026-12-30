@@ -190,6 +190,7 @@ pub fn lower<'t>(
     } else {
         b
     };
+    let device_child = export.is_some() && matches!(kind, Kind::Child);
     if let Some(device) = export {
         let name = tcx.symbol_name(inst).name.to_string();
         match kind {
@@ -230,7 +231,7 @@ pub fn lower<'t>(
             _ => return Err("CUDA futures require owned u32 inputs and no drop glue".into()),
         }
     }
-    compile(tcx, b, kind, frame, targets)
+    compile(tcx, b, kind, frame, targets, device_child)
         .map(|p| Some(Action::Emit(p)))
         .ok_or_else(|| format!("unsupported async MIR for {inst:?}"))
 }
@@ -350,12 +351,35 @@ fn pointer_field<'t>(tcx: TyCtxt<'t>, b: &Body<'t>, p: Place<'t>) -> Option<u64>
     .then_some(offset)
 }
 
+// An indirect Rust call may only become a device notification if its
+// inlining scope identifies core's inherent Waker::wake_by_ref method.
+fn waker_method<'t>(tcx: TyCtxt<'t>, b: &Body<'t>, info: SourceInfo) -> Option<bool> {
+    let (instance, _) = b.source_scopes[info.scope].inlined.as_ref()?;
+    let id = instance.def_id();
+    let owner = tcx.impl_of_assoc(id)?;
+    if tcx.impl_opt_trait_ref(owner).is_some() || tcx.crate_name(id.krate).as_str() != "core" {
+        return None;
+    }
+    let ty::Adt(def, _) = tcx.type_of(owner).skip_binder().kind() else {
+        return None;
+    };
+    match (
+        tcx.item_name(def.did()).as_str(),
+        tcx.item_name(id).as_str(),
+    ) {
+        ("Context", "waker") => Some(false),
+        ("Waker", "wake_by_ref") => Some(true),
+        _ => None,
+    }
+}
+
 fn compile<'t>(
     tcx: TyCtxt<'t>,
     b: &Body<'t>,
     kind: Kind,
     frame: Ty<'t>,
     targets: &[String],
+    device_child: bool,
 ) -> Option<Vec<u32>> {
     let env = ty::TypingEnv::fully_monomorphized();
     let layout = tcx.layout_of(env.as_query_input(frame)).ok()?;
@@ -511,6 +535,9 @@ fn compile<'t>(
                             continue;
                         }
                         if let Some(offset) = pointer_field(tcx, b, *src) {
+                            if device_child {
+                                waker_method(tcx, b, st.source_info)?;
+                            }
                             emit(47, d, (src.local.index() as u32, 0), imm(offset));
                             continue;
                         }
@@ -608,6 +635,9 @@ fn compile<'t>(
                 unwind: UnwindAction::Continue | UnwindAction::Unreachable,
                 ..
             } if child && args.len() == 1 => {
+                if device_child && !waker_method(tcx, b, block.terminator.source_info)? {
+                    return None;
+                }
                 let ty = func.ty(&b.local_decls, tcx);
                 if !matches!(ty.kind(), ty::FnPtr(..)) {
                     return None;

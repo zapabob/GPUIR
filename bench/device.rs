@@ -57,7 +57,7 @@ fn main() -> Result<()> {
         .arg("-o")
         .arg(&driver))?;
     let trace = run(&mut Command::new(driver))?.stdout;
-    if trace.len() != 65539 * 44 {
+    if trace.len() != 65539 * (4 + 4 * 5 * 5) * 4 {
         return Err("invalid reference trace".into());
     }
     fs::write(&reference, &trace)?;
@@ -91,6 +91,20 @@ fn main() -> Result<()> {
                 .arg(&dir);
             Ok(c)
         };
+        let unsupported = dir.join("owned.cuh");
+        let owned = generate("tests/native/owned_wake.rs", &unsupported)?.output()?;
+        if owned.status.success()
+            || unsupported.exists()
+            || dir.join("libowned_wake.rlib").exists()
+            || !String::from_utf8_lossy(&owned.stderr).contains("unsupported async MIR")
+        {
+            return Err(format!(
+                "unexpected owned wake result: {}",
+                String::from_utf8_lossy(&owned.stderr)
+            )
+            .into());
+        }
+        fs::write(dir.join("owned.log"), owned.stderr)?;
         let rejected = dir.join("rejected.cuh");
         let bad = generate("examples/futures.rs", &rejected)?.output()?;
         if bad.status.success()

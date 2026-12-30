@@ -98,6 +98,14 @@ impl Export<'_> {
                     continue;
                 }
                 31 => continue,
+                // Child MIR validation proves these loads and the indirect
+                // call belong to core's inlined notification path.
+                47 if matches!(kind, Function::Child) => continue,
+                39 if y == 0 && matches!(kind, Function::Child) => continue,
+                38 if y == 1 && matches!(kind, Function::Child) => {
+                    body += "++wakes;\n";
+                    continue;
+                }
                 258 if a == 1 && b == 255 && k == 0 && u64::from(y) < bytes => format!("{y}u"),
                 39 if y <= 1 && matches!(kind, Function::Resume) => {
                     if y == 0 {
@@ -112,7 +120,7 @@ impl Export<'_> {
                         .is_some_and(|(name, _)| self.children.contains(name)) =>
                 {
                     body += &format!("if (arg>={bytes}u) return 2;\n");
-                    format!("child{k}(frame+arg)")
+                    format!("child{k}(frame+arg,wakes)")
                 }
                 46 if matches!(kind, Function::Resume) => {
                     body += &format!("value={}; return {};\n", rhs()?, lhs()?);
@@ -150,16 +158,16 @@ impl Export<'_> {
         if !(1..=3).contains(&args) {
             return Err("expected one to three u32 inputs".into());
         }
-        let mut out=format!("#pragma once\n#include <cuda_runtime.h>\nnamespace gpuir {{\nstruct Input {{ unsigned args[{args}]; }};\nstruct Task {{ unsigned char frame[{size}]; unsigned status,value; }};\n");
+        let mut out=format!("#pragma once\n#include <cuda_runtime.h>\nnamespace gpuir {{\nstruct Input {{ unsigned args[{args}]; }};\nstruct Task {{ unsigned char frame[{size}]; unsigned status,value,wakes,polls,scheduled; }};\n");
         out += include_str!("task.cuh");
         for name in &self.children {
             let i = find(name)?;
-            out += &format!("__device__ unsigned child{i}(unsigned char* frame)");
+            out += &format!("__device__ unsigned child{i}(unsigned char* frame,unsigned& wakes)");
             out += &self.function(batch, i, Function::Child, 1)?;
         }
         out += "__device__ unsigned construct(unsigned char* frame,Input input)";
         out += &self.function(batch, init, Function::Init, *size)?;
-        out += "__device__ unsigned resume(unsigned char* frame,unsigned& value)";
+        out += "__device__ unsigned resume(unsigned char* frame,unsigned& value,unsigned& wakes)";
         out += &self.function(batch, find(poll)?, Function::Resume, *size)?;
         out += "}\n";
         Ok(out)

@@ -19,7 +19,14 @@ Version 0.7.0 adds direct CUDA generation for selected calls, destructors, futur
 
 After installing the pinned toolchain below, run `device-test.cmd` in Command Prompt on a machine with both test cards. This optional path generates a CUDA header alongside the Win64 library. The [example](examples/device_future.rs) takes two owned integers and performs arithmetic between zero, one or two suspension points.
 
-The [runner](bench/device.rs) compiles the header with nvcc. Each CUDA thread polls one task. The frame remains in device memory between launches. The host launches the next round and may supply a cancellation mask. Completed and cancelled tasks keep their final state. For each card the runner compares 65,539 tasks over four rounds with the [trace from ordinary rustc](tests/native/device_future.rs). It checks the Win64 library against the same trace. Logs and generated code are under `target\device`.
+The [runner](bench/device.rs) compiles the header with nvcc. Each CUDA thread owns one task and keeps its frame in device memory between launches. The runner checks 65,539 tasks on each card against a [reference executor](tests/native/device_future.rs) built with ordinary rustc. It compares the result, task state, wake count, poll count and outstanding notification after each of five rounds. It also checks the Win64 library against the same trace. Logs and generated code are under `target\device`.
+
+The [CUDA driver](bench/device.cu) starts each batch with `gpuir::start`. There are two ways to continue it.
+
+- `gpuir::step` polls every pending task once per launch.
+- `gpuir::drive` polls new tasks and those with a notification. A child that calls `cx.waker().wake_by_ref()` schedules its own task on the device. Repeated notifications count separately but request a single further poll. The per-task poll budget limits work in one launch. If the budget runs out, the task retains its notification.
+
+The example's first child wakes its parent twice. The second waits for the driver to set a byte in a notification mask. A cancellation mask takes precedence over either event. The masks must remain stable throughout the launch. The tests cover manual polling, budgets of one and four, and a launch with a zero budget.
 
 To generate the header yourself, build the tools below, set `GPUIR_NATIVE` and `GPUIR_GPU_ONLY` as shown, then run these commands. Choose a fresh absolute output path each time.
 
@@ -29,7 +36,7 @@ call gpu-rustc.cmd --edition=2021 --crate-type=rlib -Cpanic=abort -Copt-level=2 
 set "GPUIR_CUDA_FUTURE="
 ```
 
-The [CUDA driver](bench/device.cu) shows how to allocate tasks and launch `gpuir::start` and `gpuir::step`. Export requires a single concrete coroutine with one to three owned `u32` inputs and a `u32` result. The polling wrapper makes the resume function available to the compiler. The example uses a manually driven scheduler that revisits every pending task. Host wakers, I/O, borrowed inputs and destructors are outside this path. Cancelling a task discards its remaining computation.
+Export requires a single concrete coroutine with one to three owned `u32` inputs and a `u32` result. The polling wrapper makes the resume function available to the compiler. The back end recognises the pinned compiler's inlined `Context::waker` and `Waker::wake_by_ref` calls in a child future. Cloning a waker, invoking arbitrary host callbacks, performing I/O and retaining borrowed inputs or destructors are unsupported. Cancelling a task discards its remaining computation.
 
 ## Build a library
 
