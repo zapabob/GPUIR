@@ -1,4 +1,46 @@
+fn mixed(a: u128, b: u128) {
+    assert_eq!(
+        wide::prefix(a as i32, b),
+        (a as i32 as u128).wrapping_add(b)
+    );
+    assert_eq!(
+        wide::suffix(a, b as i16),
+        (a as i64).wrapping_add(b as i16 as i64)
+    );
+    assert_eq!(
+        wide::expand(a as i64, b as u32),
+        (a as i64 as i128) * (b as u32 as i128)
+    );
+    assert_eq!(wide::fold(a, b), ((a >> 64) ^ b) as u32);
+    let v = (a as i8).wrapping_add(b as i8).wrapping_mul(-3);
+    assert_eq!(
+        wide::narrow(a, b as u8),
+        if v < -7 { v as i128 } else { v as u8 as i128 }
+    );
+    assert_eq!(
+        wide::shifted(a as i128, b as u32),
+        (a as i32).wrapping_shr(b as u32) as i128
+    );
+    assert_eq!(
+        wide::convert(a as i8, b as u16),
+        a as i8 as u128 ^ ((b & 65535) << 100)
+    );
+    assert_eq!(
+        wide::promoted(a as u64, b as isize),
+        a as u64 as i128 - b as isize as i128
+    );
+    assert_eq!(
+        wide::signed_case(a as i128, b),
+        match a as i16 {
+            -1 => b,
+            i16::MIN => !b,
+            _ => b.wrapping_add(a),
+        }
+    );
+    assert_eq!(wide::flag(a as i128, b), a <= b);
+}
 fn check(a: u128, b: u128) {
+    mixed(a, b);
     use std::panic::catch_unwind;
     assert_eq!(catch_unwind(|| wide::quotient(a, b)).ok(), a.checked_div(b));
     assert_eq!(catch_unwind(|| wide::residue(a, b)).ok(), a.checked_rem(b));
@@ -105,6 +147,15 @@ fn check_shift(a: u128, count: u32) {
     );
 }
 fn main() {
+    for width in [8, 16, 32, 64] {
+        let sign = 1u128 << (width - 1);
+        for a in [sign - 1, sign, sign + 1, sign * 2 - 1, sign * 2] {
+            for b in [0, 1, 31, 32, 63, 64, 127, 128, sign, u128::MAX] {
+                mixed(a, b);
+                mixed(b, a);
+            }
+        }
+    }
     use std::sync::Mutex;
     static PANICS: Mutex<Vec<(String, String, u32)>> = Mutex::new(Vec::new());
     let hook = std::panic::take_hook();

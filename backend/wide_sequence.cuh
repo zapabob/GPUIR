@@ -24,11 +24,12 @@ __device__ bool wide_slots(Plan p,const unsigned* stream,unsigned* slots,Live* a
             if (s[0]==26) out=in[s[4]];
             if (s[0]==27) out=in[s[4]]|in[s[5]];
             if (s[0]==28) out=0;
-            Live def=s[0]<26 && s[0]!=15 ? local_bit(s[1]) : 0;
+            unsigned dst=s[1]&255;
+            Live def=s[0]<26 && s[0]!=15 ? local_bit(dst) : 0;
             Live next=(out&~def)|local_bit(s[2])|local_bit(s[3]);
             if (next!=in[i]) {in[i]=next;changed=true;}
             after[i]=out;
-            if (out&def) conflict[s[1]]|=out&~def;
+            if (out&def) conflict[dst]|=out&~def;
         }
     }
     // Any other live-in would read an uninitialised slot on some path.
@@ -58,13 +59,45 @@ __device__ void wide_compare(unsigned op) {
     emit(0x0f,0xb6,0xc0,0x31,0xd2);
 }
 
+// Each narrow local holds its sign- or zero-extended value in RDX:RAX.
+// Normalise after every assignment so wrapping occurs at the Rust width.
+__device__ void wide_normalise(unsigned type) {
+    if (!type) return;
+    unsigned width=(type-1)&3;
+    bool sign=type>4;
+    if (width<2) emit(0x48,0x0f,(sign?0xbe:0xb6)+width,0xc0);
+    else if (width==2) {
+        if (sign) emit(0x48,0x63,0xc0);
+        else emit(0x89,0xc0);
+    }
+    if (sign) emit(0x48,0x99);
+    else emit(0x31,0xd2);
+}
+
+__device__ void wide_store(unsigned slot) {
+    emit(0x48,0x89,0x44,0x24,16*slot,0x48,0x89,0x54,0x24,16*slot+8);
+}
+
 __device__ bool wide_sequence(Plan p,const unsigned* stream) {
     Live after[48];
     unsigned slots[64],offset[48],fix[48];
     if (!wide_slots(p,stream,slots,after)) return false;
     emit(0x48,0x83,0xec,120);
-    emit(0x48,0x89,0x4c,0x24,0,0x48,0x89,0x54,0x24,8);
-    if (p.b==2) emit(0x4c,0x89,0x44,0x24,16,0x4c,0x89,0x4c,0x24,24);
+    unsigned first=(p.c>>8)&255,second=p.c>>16;
+    // A narrow first argument leaves RDX available to the second argument.
+    // Save it before CQO or XOR EDX,EDX can overwrite it.
+    if (p.b==2) {
+        if (first) emit(0x48,0x89,0x54,0x24,16,0x4c,0x89,0x44,0x24,24);
+        else emit(0x4c,0x89,0x44,0x24,16,0x4c,0x89,0x4c,0x24,24);
+    }
+    emit(0x48,0x89,0xc8);
+    wide_normalise(first);
+    wide_store(0);
+    if (second) {
+        emit(0x48,0x8b,0x44,0x24,16);
+        wide_normalise(second);
+        wide_store(1);
+    }
     for (unsigned i=0;i<p.a;i++) {
         const unsigned* s=stream+12*i;
         offset[i]=size;
@@ -88,6 +121,9 @@ __device__ bool wide_sequence(Plan p,const unsigned* stream) {
             emit(0x0f,0x84);fix[i]=size;imm(0);byte(0xe9);imm(0);
             continue;
         }
+        unsigned type=s[1]>>8,dst=s[1]&255;
+        if (type && s[0]>=7 && s[0]<=9)
+            emit(0x41,0x83,0xe0,(8u<<((type-1)&3))-1);
         if (s[0]>=18) wide_compare(s[0]);
         else if (s[0]==14 || s[0]==17) {
             // Equality over both halves, with a canonical zero-extended bool.
@@ -95,9 +131,9 @@ __device__ bool wide_sequence(Plan p,const unsigned* stream) {
             emit(0x0f,s[0]==14?0x94:0x95,0xc0,0x0f,0xb6,0xc0,0x31,0xd2);
         } else if (s[0]>=10) wide_div(s[0]>=12,s[0]&1,true);
         else wide(s[0]);
-        if (i+1==p.a || !(after[i]&local_bit(s[1]))) continue;
-        unsigned slot=slots[s[1]];
-        emit(0x48,0x89,0x44,0x24,16*slot,0x48,0x89,0x54,0x24,16*slot+8);
+        wide_normalise(type);
+        if (i+1==p.a || !(after[i]&local_bit(dst))) continue;
+        wide_store(slots[dst]);
     }
     if (!p.c) emit(0x48,0x83,0xc4,120,0xc3);
     if (size>sizeof(data)) return false;

@@ -224,13 +224,13 @@ fn wide_division(body: &Body<'_>) -> Option<Vec<u32>> {
 // Rust on the pinned Win64 target passes each 128-bit integer in two GPRs.
 pub fn wide_integer(body: &Body<'_>) -> Option<Vec<u32>> {
     let t = body.return_ty();
-    if !matches!(
-        t.kind(),
-        ty::Uint(ty::UintTy::U128) | ty::Int(ty::IntTy::I128)
-    ) || !matches!(body.arg_count, 1 | 2)
-        || body.local_decls[Local::from_usize(1)].ty != t
+    if !matches!(body.arg_count, 1 | 2)
+        || !body.local_decls.iter().any(|d| wide_type(d.ty) == Some(0))
     {
         return None;
+    }
+    if wide_type(t)? != 0 || body.local_decls[Local::from_usize(1)].ty != t {
+        return wide_sequence(body);
     }
     if body.basic_blocks.len() != 1 {
         return wide_division(body).or_else(|| wide_sequence(body));
@@ -257,9 +257,40 @@ fn wide_op(op: BinOp, signed: bool) -> Option<u32> {
     })
 }
 
+// Win64 integer widths. Zero denotes a full pair, 1..4 unsigned and 5..8 signed.
+fn wide_type(t: ty::Ty<'_>) -> Option<u32> {
+    use ty::{IntTy::*, UintTy::*};
+    Some(match t.kind() {
+        ty::Uint(U128) | ty::Int(I128) => 0,
+        ty::Bool | ty::Uint(U8) => 1,
+        ty::Uint(U16) => 2,
+        ty::Uint(U32) => 3,
+        ty::Uint(U64 | Usize) => 4,
+        ty::Int(I8) => 5,
+        ty::Int(I16) => 6,
+        ty::Int(I32) => 7,
+        ty::Int(I64 | Isize) => 8,
+        _ => return None,
+    })
+}
+
+fn extend_literal(bits: u128, code: u32) -> u128 {
+    if code <= 4 {
+        return bits;
+    }
+    let shift = 128 - (8 << (code - 5));
+    (((bits << shift) as i128) >> shift) as u128
+}
+
 fn wide_source(x: &Operand<'_>) -> Option<(u32, u128)> {
     match x {
-        Operand::Constant(c) => Some((255, c.const_.try_to_scalar_int()?.to_bits_unchecked())),
+        Operand::Constant(c) => Some((
+            255,
+            extend_literal(
+                c.const_.try_to_scalar_int()?.to_bits_unchecked(),
+                wide_type(c.const_.ty())?,
+            ),
+        )),
         _ => Some((operand(x)?.0, 0)),
     }
 }
@@ -267,18 +298,19 @@ fn wide_source(x: &Operand<'_>) -> Option<(u32, u128)> {
 // Keep MIR locals virtual. The CUDA thread computes live ranges and allocates
 // pairs of machine words after the whole expression is available.
 fn wide_sequence(body: &Body<'_>) -> Option<Vec<u32>> {
-    let t = body.return_ty();
-    if body.local_decls.len() > 64
-        || body.args_iter().any(|i| body.local_decls[i].ty != t)
-        || body
-            .local_decls
-            .iter()
-            .any(|d| d.ty != t && !d.ty.is_bool())
-    {
+    if body.local_decls.len() > 64 {
         return None;
     }
-    let signed = matches!(t.kind(), ty::Int(_));
-    let mut plan = vec![8, 0, body.arg_count as u32, 1, 0];
+    let types = body
+        .local_decls
+        .iter()
+        .map(|d| wide_type(d.ty))
+        .collect::<Option<Vec<_>>>()?;
+    let mut abi = 1;
+    for a in body.args_iter() {
+        abi |= types[a.index()] << (8 * a.index());
+    }
+    let mut plan = vec![8, 0, body.arg_count as u32, abi, 0];
     let mut starts = Vec::new();
     let mut edges = Vec::new();
     for bb in body.basic_blocks.iter() {
@@ -291,7 +323,8 @@ fn wide_sequence(body: &Body<'_>) -> Option<Vec<u32>> {
                 StatementKind::Assign(a) => a,
                 _ => return None,
             };
-            let dst = slot(a.0)?;
+            let dst = slot(a.0)? | (types[a.0.local.index()] << 8);
+            let signed = matches!(body.local_decls[a.0.local].ty.kind(), ty::Int(_));
             let (op, (left, x), (right, y)) = match &a.1 {
                 Rvalue::BinaryOp(op, args) => (
                     match op {
@@ -318,15 +351,15 @@ fn wide_sequence(body: &Body<'_>) -> Option<Vec<u32>> {
                                 BinOp::Gt => 20,
                                 _ => 21,
                             };
-                            let is_signed = signed
-                                && match &args.0 {
-                                    Operand::Constant(c) => c.const_.ty() == t,
-                                    _ => {
-                                        body.local_decls
-                                            [Local::from_usize(operand(&args.0)?.0 as usize)]
-                                        .ty == t
-                                    }
-                                };
+                            let lhs = match &args.0 {
+                                Operand::Constant(c) => c.const_.ty(),
+                                _ => {
+                                    body.local_decls
+                                        [Local::from_usize(operand(&args.0)?.0 as usize)]
+                                    .ty
+                                }
+                            };
+                            let is_signed = matches!(lhs.kind(), ty::Int(_));
                             relation + 4 * u32::from(is_signed)
                         }
                         _ => wide_op(*op, signed)?,
@@ -347,7 +380,9 @@ fn wide_sequence(body: &Body<'_>) -> Option<Vec<u32>> {
                     ),
                 ),
                 Rvalue::UnaryOp(UnOp::Neg, v) => (2, (255, 0), wide_source(v)?),
-                Rvalue::Use(v, _) => (1, wide_source(v)?, (255, 0)),
+                Rvalue::Use(v, _) | Rvalue::Cast(CastKind::IntToInt, v, _) => {
+                    (1, wide_source(v)?, (255, 0))
+                }
                 _ => return None,
             };
             if plan[1] >= 48 {
@@ -377,6 +412,7 @@ fn wide_sequence(body: &Body<'_>) -> Option<Vec<u32>> {
                 // A miss tries the next case. The last miss jumps to otherwise.
                 let first = plan[1];
                 for (value, target) in targets.iter() {
+                    let value = extend_literal(value, types[source as usize]);
                     if plan[1] >= 48 {
                         return None;
                     }

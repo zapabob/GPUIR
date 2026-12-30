@@ -1,5 +1,55 @@
 #![no_std]
 #[inline(never)]
+pub fn prefix(a: i32, b: u128) -> u128 {
+    (a as u128).wrapping_add(b)
+}
+#[inline(never)]
+pub fn suffix(a: u128, b: i16) -> i64 {
+    (a as i64).wrapping_add(b as i64)
+}
+#[inline(never)]
+pub fn expand(a: i64, b: u32) -> i128 {
+    (a as i128).wrapping_mul(b as i128)
+}
+#[inline(never)]
+pub fn fold(a: u128, b: u128) -> u32 {
+    (a >> 64) as u32 ^ b as u32
+}
+#[inline(never)]
+pub fn narrow(a: u128, b: u8) -> i128 {
+    let x = (a as i8).wrapping_add(b as i8);
+    let y = x.wrapping_mul(-3);
+    if y < -7 {
+        y as i128
+    } else {
+        (y as u8) as i128
+    }
+}
+#[inline(never)]
+pub fn shifted(a: i128, b: u32) -> i128 {
+    (a as i32).wrapping_shr(b) as i128
+}
+#[inline(never)]
+pub fn convert(a: i8, b: u16) -> u128 {
+    (a as u128) ^ ((b as u128) << 100)
+}
+#[inline(never)]
+pub fn promoted(a: u64, b: isize) -> i128 {
+    (a as i128).wrapping_sub(b as i128)
+}
+#[inline(never)]
+pub fn signed_case(a: i128, b: u128) -> u128 {
+    match a as i16 {
+        -1 => b,
+        -32768 => !b,
+        _ => b.wrapping_add(a as u128),
+    }
+}
+#[inline(never)]
+pub fn flag(a: i128, b: u128) -> bool {
+    (a as u128) <= b
+}
+#[inline(never)]
 pub fn guarded(a: u128, b: u128) -> u128 {
     if b == 0 {
         a

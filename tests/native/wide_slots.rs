@@ -7,7 +7,11 @@ fn generate(uuid: &str, ops: &[[u32; 4]], expected: i32) {
 }
 
 fn check<const N: usize>(uuid: &str, ops: &[[u32; N]], graph: bool, expected: i32) {
-    let mut words = vec![0xc000_0001, 8, ops.len() as u32, 2, graph as u32, 0];
+    check_types(uuid, ops, u32::from(graph), expected);
+}
+
+fn check_types<const N: usize>(uuid: &str, ops: &[[u32; N]], abi: u32, expected: i32) {
+    let mut words = vec![0xc000_0001, 8, ops.len() as u32, 2, abi, 0];
     for op in ops {
         words.extend(op);
         words.resize(words.len() + 12 - N, 0);
@@ -68,6 +72,12 @@ fn main() {
         let assign = [1, 0, 1, 2, 0, 0];
         let jump = [26, 0, 255, 255, 4, 0];
         let ret = [28, 0, 0, 255, 0, 0];
+        // Width tags are bytes. Invalid values must not alias valid slots.
+        check_types(uuid, &[assign, ret], 1 | (8 << 8) | (8 << 16), 0);
+        check_types(uuid, &[assign, ret], 1 | (9 << 8), 1);
+        check_types(uuid, &[assign, ret], 1 | (9 << 16), 1);
+        check(uuid, &[[1, 9 << 8, 1, 2, 0, 0], ret], true, 1);
+        check(uuid, &[[1, (8 << 8) | 64, 1, 2, 0, 0], ret], true, 1);
         check(uuid, &[branch, assign, jump, assign, ret], true, 0);
         // The second edge can reach the return before local zero is defined.
         check(uuid, &[branch, assign, jump, jump, ret], true, 3);
