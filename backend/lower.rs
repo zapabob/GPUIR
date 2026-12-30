@@ -270,13 +270,14 @@ pub fn unit(tcx: TyCtxt<'_>) -> Result<crate::bridge::Unit, String> {
                     continue;
                 }
             }
-            // Fat references may be passed and returned entirely in registers,
-            // even when the MIR constructs a niche-encoded enum around them.
+            // Borrowed buffer descriptors and slice pairs can have register
+            // ABIs even when their MIR accesses aggregate fields.
             if strict
                 && sig.abi() == ExternAbi::Rust
                 && std::iter::once(&abi.ret).chain(abi.args.iter()).any(|arg| {
-                    matches!(arg.mode, PassMode::Pair(..))
-                        && crate::aggregate::slice_abi(arg.layout.ty)
+                    (matches!(arg.mode, PassMode::Pair(..))
+                        && crate::aggregate::slice_abi(arg.layout.ty))
+                        || crate::aggregate::buffer_ref(tcx, arg.layout.ty).is_some()
                 })
             {
                 let modes = std::iter::once(&abi.ret.mode)

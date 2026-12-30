@@ -22,6 +22,25 @@ fn slice_ty(t: ty::Ty<'_>) -> bool {
 pub(crate) fn slice_abi(t: ty::Ty<'_>) -> bool {
     slice_ty(t) || matches!(t.kind(),ty::Adt(_,args) if args.types().any(slice_ty))
 }
+pub(crate) fn buffer_ref<'t>(tcx: TyCtxt<'t>, t: ty::Ty<'t>) -> Option<ty::Ty<'t>> {
+    let ty::Ref(_, inner, _) = t.kind() else {
+        return None;
+    };
+    let ty::Adt(def, _) = inner.kind() else {
+        return None;
+    };
+    let vector = |t: ty::Ty<'t>| matches!(t.kind(),ty::Adt(d,_) if tcx.is_diagnostic_item(rustc_span::sym::Vec,d.did()));
+    // String and single-field vector wrappers share this projection path.
+    if vector(inner) {
+        return Some(inner);
+    }
+    if !def.is_struct() || def.non_enum_variant().fields.len() != 1 {
+        return None;
+    }
+    let env = ty::TypingEnv::fully_monomorphized();
+    let layout = tcx.layout_of(env.as_query_input(inner)).ok()?;
+    vector(layout.field(&LayoutCx::new(tcx, env), 0).ty).then_some(inner)
+}
 #[derive(Clone)]
 enum Literal {
     Bits(u64),
@@ -112,6 +131,9 @@ fn constant_tuples<'t>(tcx: TyCtxt<'t>, body: &Body<'t>) -> Vec<Option<Vec<Liter
 }
 #[derive(Clone, Default)]
 struct Node {
+    borrowed: bool,
+    // Physical words of a buffer descriptor are transferable as a unit only.
+    opaque: bool,
     slice: bool,
     text: bool,
     constants: Option<Vec<Literal>>,
@@ -155,6 +177,69 @@ impl Node {
             return Some(n);
         }
         match l.ty.kind() {
+            ty::Adt(def, args)
+                if cx
+                    .calc
+                    .cx
+                    .is_diagnostic_item(rustc_span::sym::Vec, def.did()) =>
+            {
+                // A move transfers ownership of the allocation. Never follow
+                // its pointer or assume a particular pointer/capacity order.
+                if l.fields.count() != 2 || l.size.bytes() != 24 || args.types().count() != 2 {
+                    return None;
+                }
+                let allocator = cx
+                    .calc
+                    .cx
+                    .layout_of(ty::TypingEnv::fully_monomorphized().as_query_input(args.type_at(1)))
+                    .ok()?;
+                if allocator.size.bytes() != 0 {
+                    return None;
+                }
+                *budget = budget.checked_sub(4)?;
+                for i in 0..2 {
+                    let field = l.field(cx, i);
+                    let at = l.fields.offset(i).bytes();
+                    if at.checked_add(field.size.bytes())? > 24
+                        || offset + at + field.size.bytes() > 0x800000
+                    {
+                        return None;
+                    }
+                    let word = |pos: u64| Self {
+                        offset: pos as u32,
+                        width: 32,
+                        mode: 256,
+                        ..Self::default()
+                    };
+                    let pos = offset + at;
+                    if field.ty == cx.calc.cx.types.usize {
+                        n.fields.push(word(pos));
+                    } else if field.size.bytes() == 16 {
+                        n.fields.push(Self {
+                            opaque: true,
+                            offset: pos as u32,
+                            fields: vec![word(pos), word(pos + 8)],
+                            ..Self::default()
+                        });
+                    } else {
+                        return None;
+                    }
+                }
+                let [a, b] = n.fields.as_slice() else {
+                    return None;
+                };
+                let (buf, len) = if a.opaque { (a, b) } else { (b, a) };
+                if !buf.opaque
+                    || len.width != 32
+                    || !matches!(
+                        (buf.offset - n.offset, len.offset - n.offset),
+                        (0, 16) | (8, 0)
+                    )
+                {
+                    return None;
+                }
+                return Some(n);
+            }
             ty::Ref(_, t, _) if slice_ty(l.ty) && l.size.bytes() == 16 && l.fields.count() == 2 => {
                 *budget = budget.checked_sub(2)?;
                 n.text = t.is_str();
@@ -412,7 +497,8 @@ impl Node {
             }
             return Some(());
         }
-        if self.single != src.single
+        if self.opaque != src.opaque
+            || self.single != src.single
             || self.tag.is_some() != src.tag.is_some()
             || self.fields.len() != src.fields.len()
             || self.width != src.width
@@ -471,7 +557,7 @@ impl Node {
     ) -> Option<()> {
         match op {
             Operand::Copy(p) | Operand::Move(p) => self.transfer(place(vars, *p)?, out),
-            Operand::Constant(c) if self.niche_pair().is_some() => {
+            Operand::Constant(c) if self.niche.is_some() => {
                 let t = c.const_.ty();
                 let val = c
                     .const_
@@ -506,7 +592,18 @@ fn place<'a>(vars: &'a [Node], p: Place<'_>) -> Option<&'a Node> {
     if n.constants.is_some() && !p.projection.is_empty() {
         return None;
     }
-    for proj in p.projection {
+    let projection = if n.borrowed {
+        let [ProjectionElem::Deref, rest @ ..] = &p.projection[..] else {
+            return None;
+        };
+        rest
+    } else {
+        &p.projection[..]
+    };
+    for &proj in projection {
+        if n.opaque {
+            return None;
+        }
         let index = match proj {
             ProjectionElem::Downcast(_, v)
                 if n.is_enum() && n.single.is_none_or(|i| i == v.index()) =>
@@ -594,6 +691,25 @@ pub fn lower<'t>(tcx: TyCtxt<'t>, b: &Body<'t>, modes: &[&PassMode]) -> Option<V
                 ..Node::default()
             });
             continue;
+        }
+        // Writes through a reference must reach the caller. Only address
+        // the descriptor after an explicit MIR dereference of this argument.
+        if i > 0 && matches!(modes.get(i), Some(PassMode::Direct(_))) {
+            if let Some(inner) = buffer_ref(tcx, decl.ty) {
+                argc += 1;
+                if argc > 4 {
+                    return None;
+                }
+                let layout = tcx.layout_of(env.as_query_input(inner)).ok()?;
+                let mut node = Node::layout(&cx, layout, 0, &mut budget)?;
+                node.borrowed = true;
+                node.leaves(&mut |v| {
+                    v.slot = 0x80000000 | (v.offset << 8) | v.width | argc;
+                    Some(())
+                })?;
+                vars.push(node);
+                continue;
+            }
         }
         let layout = tcx.layout_of(env.as_query_input(decl.ty)).ok()?;
         let mut n = Node::layout(&cx, layout, 0, &mut budget)?;
@@ -711,6 +827,7 @@ pub fn lower<'t>(tcx: TyCtxt<'t>, b: &Body<'t>, modes: &[&PassMode]) -> Option<V
                     continue
                 }
                 StatementKind::StorageLive(_)
+                | StatementKind::StorageAlloc(_)
                 | StatementKind::StorageDead(_)
                 | StatementKind::Nop => continue,
                 _ => return None,

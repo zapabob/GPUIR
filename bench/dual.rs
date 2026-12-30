@@ -33,6 +33,8 @@ fn check(dir: &Path, uuid: &str, name: &str, arch: &str) -> Result<()> {
         ("wide", "wide", 48),
         ("wide_flow", "wide_flow", 2),
         ("literals", "literals", 15),
+        ("owned", "owned", 19),
+        ("unsupported_owned", "", 0),
         ("callbacks", "callbacks", 7),
         ("guards", "guards", 6),
         ("futures", "futures", 8),
@@ -53,7 +55,8 @@ fn check(dir: &Path, uuid: &str, name: &str, arch: &str) -> Result<()> {
             (case, "-Cpanic=unwind")
         };
         let lib = dir.join(format!("lib{case}.rlib"));
-        let result = compiler()?
+        let mut build = compiler()?;
+        build
             .env("CUDA_VISIBLE_DEVICES", uuid)
             .env("GPUIR_GPU_ONLY", "1")
             .env("GPUIR_ALLOW_LLVM", "1")
@@ -74,8 +77,16 @@ fn check(dir: &Path, uuid: &str, name: &str, arch: &str) -> Result<()> {
                 format!("examples/{source}.rs")
             })
             .arg("-o")
-            .arg(&lib)
-            .output()?;
+            .arg(&lib);
+        if case == "unsupported_owned" {
+            // Isolate choose from the compiler's separate drop glue. This
+            // rejection must come from the MIR with an outstanding Drop.
+            build
+                .env_remove("GPUIR_GPU_ONLY")
+                .env("GPUIR_SPLIT", "native")
+                .env("GPUIR_FUNCTIONS", "choose");
+        }
+        let result = build.output()?;
         let log = format!(
             "{}{}",
             String::from_utf8_lossy(&result.stdout),
@@ -84,8 +95,12 @@ fn check(dir: &Path, uuid: &str, name: &str, arch: &str) -> Result<()> {
         fs::write(dir.join(format!("{case}.log")), &log)?;
         if count == 0 {
             if result.status.success()
+                || (case == "unsupported_owned" && !log.contains("GPUIR CUDA selected=choose"))
                 || !log.contains(
-                    if matches!(case, "unsupported_aggregate" | "unsupported_result") {
+                    if matches!(
+                        case,
+                        "unsupported_aggregate" | "unsupported_result" | "unsupported_owned"
+                    ) {
                         "unsupported aggregate ABI or MIR"
                     } else if case == "unsupported_future" {
                         "unsupported poll layout"
@@ -133,10 +148,18 @@ fn check(dir: &Path, uuid: &str, name: &str, arch: &str) -> Result<()> {
                 s.starts_with("GPUIR CUDA coff=")
                     && s.contains(&format!(" frames={frames} scopes="))
             })
-            || (case == "wide_flow" && !log.lines().any(|s| s.strip_prefix("GPUIR CUDA wide_max_ops=")
-                .and_then(|n| n.parse::<usize>().ok()).is_some_and(|n| (49..=512).contains(&n))))
-            || (case == "wide_flow" && !log.lines().any(|s| s.strip_prefix("GPUIR CUDA extended_bytes=")
-                .and_then(|n| n.parse::<usize>().ok()).is_some_and(|n| (4097..=32768).contains(&n))))
+            || (case == "wide_flow"
+                && !log.lines().any(|s| {
+                    s.strip_prefix("GPUIR CUDA wide_max_ops=")
+                        .and_then(|n| n.parse::<usize>().ok())
+                        .is_some_and(|n| (49..=512).contains(&n))
+                }))
+            || (case == "wide_flow"
+                && !log.lines().any(|s| {
+                    s.strip_prefix("GPUIR CUDA extended_bytes=")
+                        .and_then(|n| n.parse::<usize>().ok())
+                        .is_some_and(|n| (4097..=32768).contains(&n))
+                }))
             || (case == "spills" && !log.lines().any(|s| s == "GPUIR CUDA spills=5"))
             || log.contains("LLVM")
             || log.contains("gpucc")
@@ -181,6 +204,7 @@ fn check(dir: &Path, uuid: &str, name: &str, arch: &str) -> Result<()> {
             "aggregates"=>"65536 by-value aggregate cases passed",
             "faults"=>"65536 compound error cases passed",
             "literals"=>"65537 static string and optional tuple cases passed",
+            "owned"=>"65536 owned buffer transfers and caller drops passed",
             "wide_flow"=>"65536 wide switch and loop cases passed",
             "spills"=>"65536 spill cases and four unwinds passed",
             "arms"=>"65536 enum moves and 41-way matches passed",
