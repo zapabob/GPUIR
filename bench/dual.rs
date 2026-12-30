@@ -114,6 +114,10 @@ fn check(dir: &Path, uuid: &str, name: &str, arch: &str) -> Result<()> {
             || !log
                 .lines()
                 .any(|s| s == format!("GPUIR CUDA layout={count}"))
+            || !log.lines().any(|s| {
+                s.starts_with("GPUIR CUDA coff=")
+                    && s.contains(&format!(" frames={frames} scopes="))
+            })
             || log.contains("LLVM")
             || log.contains("gpucc")
         {

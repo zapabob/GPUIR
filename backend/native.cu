@@ -122,6 +122,7 @@ static bool ok(cudaError_t status) {
     return false;
 }
 #include "layout.cuh"
+#include "coff.cuh"
 static bool valid_slot(unsigned s,unsigned argc) {
     if (s<64) return true;
     unsigned width=s&0x70, arg=s&15;
@@ -135,6 +136,8 @@ int main() {
     _setmode(_fileno(stdout),_O_BINARY);
     unsigned n=0;
     if (fread(&n,sizeof(n),1,stdin)!=1) return 1;
+    const bool object=(n&0xf0000000u)==0xf0000000u;
+    if (object) n&=~0x10000000u;
     const bool packed=(n&0xe0000000u)==0xe0000000u;
     if (packed) n&=~0x20000000u;
     bool extended=(n&0xc0000000u)==0xc0000000u;
@@ -226,6 +229,14 @@ int main() {
     if (results) cudaFree(results);
     cudaFree(plans);
     if (!good) return 2;
+    if (object) {
+        unsigned bytes=8+unsigned(image.size());
+        for (const auto& c:output) {
+            if (c.site_count>48 || !c.size || c.size>sizeof(c.data)) return 3;
+            bytes+=8+4*c.site_count;
+        }
+        if (fwrite(&bytes,4,1,stdout)!=1) return 4;
+    }
     if (packed) {
         if (fwrite(&total,sizeof(total),1,stdout)!=1 ||
             fwrite(image.data(),1,image.size(),stdout)!=image.size()) return 4;
@@ -238,5 +249,6 @@ int main() {
         if (extended && (fwrite(&c.site_count,sizeof(unsigned),1,stdout)!=1 ||
             fwrite(c.sites,sizeof(unsigned),c.site_count,stdout)!=c.site_count)) return 4;
     }
+    if (object && (fflush(stdout)!=0 || !finish_coff(n))) return 5;
     return fflush(stdout)!=0;
 }

@@ -1,0 +1,57 @@
+//! Synthetic v4 record tests. Exercise COFF limits without linking synthetic code.
+use std::io::{Read, Write};
+use std::process::{Command, Stdio};
+
+fn tables(device: &str, words: &[u32]) -> std::process::Output {
+    let mut child = Command::new(std::env::var_os("GPUIR_NATIVE").unwrap())
+        .env("CUDA_VISIBLE_DEVICES", device)
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .unwrap();
+    let mut input = child.stdin.take().unwrap();
+    // One simple leaf with an eight-byte name.
+    for v in [0xf0000001u32, 5, 1, 1, 0, 0, 8, 0x61616161, 0x62626262] {
+        input.write_all(&v.to_le_bytes()).unwrap();
+    }
+    let mut phase = [0; 58];
+    child
+        .stdout
+        .as_mut()
+        .unwrap()
+        .read_exact(&mut phase)
+        .unwrap();
+    assert_eq!(phase[..4], 54u32.to_le_bytes());
+    let bytes: Vec<_> = words.iter().flat_map(|w| w.to_le_bytes()).collect();
+    input.write_all(&bytes).unwrap();
+    drop(input);
+    child.wait_with_output().unwrap()
+}
+
+#[test]
+fn relocation_limit() {
+    for device in ["0", "1"] {
+        let mut request = vec![16, 1, 65534, 0, 0, 0, 0];
+        for i in 0..65534 {
+            request.extend([i % 12, 0]);
+        }
+        let result = tables(device, &request);
+        eprintln!("{}", String::from_utf8_lossy(&result.stderr));
+        assert!(result.status.success());
+        assert_eq!(result.stdout.len(), 64 + 655340);
+        assert_eq!(result.stdout[52..54], 65534u16.to_le_bytes());
+        for (i, r) in result.stdout[64..].as_chunks::<10>().0.iter().enumerate() {
+            assert_eq!(*r, [(i % 12) as u8, 0, 0, 0, 0, 0, 0, 0, 4, 0]);
+        }
+        for bad in [
+            &[16, 1, 65535, 0, 0, 0, 0][..],
+            &[16, 1, 0, 0, 1, 1, 1, 0, 8, 1, 0, 1, 1, 2, 9],
+            &[16, 1, 0, 0, 1, 1, 0, 0, 8, 0, 0, 0],
+        ] {
+            let rejected = tables(device, bad);
+            assert_eq!(rejected.status.code(), Some(5));
+            assert!(rejected.stdout.is_empty());
+        }
+    }
+}

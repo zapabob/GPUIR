@@ -14,7 +14,8 @@ pub struct Cleanup {
 }
 #[derive(Default)]
 pub struct Sites {
-    pub relocations: Vec<u8>,
+    pub calls: Vec<[u32; 2]>,
+    pub panics: Vec<[u32; 4]>,
     pub symbols: Vec<u8>,
     targets: BTreeMap<String, u32>,
     pub locations: Vec<(u32, u32, u32)>,
@@ -93,7 +94,7 @@ impl Sites {
                 {
                     return Err(Error::other("invalid direct call"));
                 }
-                self.reloc(base + off as u32, pair[1][7], 4);
+                self.calls.push([base + off as u32, pair[1][7]]);
                 count -= 1;
                 continue;
             }
@@ -130,11 +131,6 @@ impl Sites {
         }
         Ok(scope)
     }
-    fn reloc(&mut self, offset: u32, index: u32, kind: u16) {
-        self.relocations.extend(offset.to_le_bytes());
-        self.relocations.extend(index.to_le_bytes());
-        self.relocations.extend(kind.to_le_bytes());
-    }
     pub fn finish(
         &mut self,
         tcx: TyCtxt<'_>,
@@ -142,7 +138,7 @@ impl Sites {
         strings: &mut Vec<u8>,
         first: u32,
     ) -> io::Result<()> {
-        if self.locations.len() * 3 + self.relocations.len() / 10 >= u16::MAX as usize {
+        if self.locations.len() * 3 + self.calls.len() >= u16::MAX as usize {
             return Err(Error::other("COFF relocation limit"));
         }
         for (offset, op, pos) in std::mem::take(&mut self.locations) {
@@ -197,9 +193,7 @@ impl Sites {
             text.extend((loc.line as u32).to_le_bytes());
             text.extend((loc.col.0 as u32 + 1).to_le_bytes());
             text.extend(filename.bytes());
-            self.reloc(offset - 5, local, 4); // AMD64_REL32, LEA
-            self.reloc(offset, target, 4); // AMD64_REL32, JMP or CALL
-            self.reloc(start, local, 1); // AMD64_ADDR64, file pointer
+            self.panics.push([offset, target, local, start]);
         }
         Ok(())
     }

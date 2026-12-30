@@ -346,9 +346,9 @@ pub fn compile(
         .stdout(Stdio::piped())
         .spawn()?;
     let mut input = child.stdin.take().ok_or(Error::other("CUDA stdin"))?;
-    // V3 returns the aligned text, external function symbols and long names
+    // V4 returns the aligned text, external function symbols and long names
     // together, followed by function lengths and site metadata.
-    let header = batch.len() as u32 | 0xe000_0000;
+    let header = batch.len() as u32 | 0xf000_0000;
     input.write_all(&header.to_le_bytes())?;
     for (_, p) in batch {
         for v in p {
@@ -363,12 +363,17 @@ pub fn compile(
         )?;
         input.write_all(name.as_bytes())?;
     }
-    drop(input);
-    let output = child.wait_with_output()?;
-    if !output.status.success() {
-        return Err(Error::other("CUDA generation failed"));
+    // Keep the CUDA context alive while rustc resolves locations and symbols.
+    let mut pipe = child.stdout.take().ok_or(Error::other("CUDA stdout"))?;
+    let mut size = [0; 4];
+    pipe.read_exact(&mut size)?;
+    let bytes = u32::from_le_bytes(size) as usize;
+    if bytes > 12 + 0x400_0000 + batch.len() * (4096 + 18 + 200) {
+        return Err(Error::other("excessive CUDA layout"));
     }
-    let mut data = output.stdout.as_slice();
+    let mut image = vec![0; bytes];
+    pipe.read_exact(&mut image)?;
+    let mut data = image.as_slice();
     fn word(data: &mut &[u8]) -> std::io::Result<usize> {
         let mut bytes = [0; 4];
         data.read_exact(&mut bytes)?;
@@ -448,99 +453,94 @@ pub fn compile(
     }
     sites.finish(tcx, &mut text, &mut strings, batch.len() as u32)?;
     symbols.extend(sites.symbols);
-    let reloc = sites.relocations;
-    let mut pdata = Vec::new();
-    let mut fixups = Vec::new();
-    // One UNWIND_INFO covers the common four-byte SUB RSP,120 prologue.
-    // UWOP_ALLOC_SMALL stores (120-8)/8 in the upper nibble.
-    let mut xdata = vec![1, 4, 1, 0, 4, 0xe2, 0, 0];
-    let mut xrel = Vec::new();
-    let mut sections = vec![(
-        b".text".as_slice(),
-        text.as_slice(),
-        reloc.as_slice(),
-        0x60500020u32,
-    )];
+    let info = (symbols.len() / 18) as u32;
+    let mut handlers = 0u32;
+    let mut ranges = Vec::new();
+    let mut descriptors = Vec::new();
+    for &(symbol, len, ref scope) in &frames {
+        let end = if scope.thunk == 0 { len } else { scope.thunk };
+        descriptors.push([
+            symbol,
+            end,
+            scope.ranges.len() as u32,
+            handlers,
+            ranges.len() as u32,
+        ]);
+        handlers += u32::from(scope.thunk != 0);
+        for &(begin, end, index) in &scope.ranges {
+            ranges.push([begin, end, scope.thunks[index]]);
+        }
+    }
+    let xrefs = handlers as usize + 3 * ranges.len();
+    if 3 * frames.len() >= 65535 || xrefs >= 65535 {
+        return Err(Error::other("COFF relocation limit"));
+    }
     if !frames.is_empty() {
-        let info = (symbols.len() / 18) as u32;
         symbols.extend(b"$unwind\0");
         symbols.extend([0, 0, 0, 0, 3, 0, 0, 0, 3, 0]);
-        let handler = info + 1;
-        if frames.iter().any(|(_, _, s)| s.thunk != 0) {
+        if handlers != 0 {
             symbols.extend([0; 4]);
             symbols.extend((strings.len() as u32).to_le_bytes());
             strings.extend(b"__C_specific_handler\0");
             symbols.extend([0, 0, 0, 0, 0, 0, 0x20, 0, 2, 0]);
         }
-        for &(symbol, mut len, ref scope) in &frames {
-            let mut unwind = 0;
-            if scope.thunk != 0 {
-                len = scope.thunk;
-                unwind = xdata.len() as u32;
-                // UNW_FLAG_UHANDLER followed by the Windows termination scope table.
-                xdata.extend([0x11, 4, 1, 0, 4, 0xe2, 0, 0]);
-                let mut entry = |target: u32, addend: u32, next: u32| {
-                    xrel.extend((xdata.len() as u32).to_le_bytes());
-                    xrel.extend(target.to_le_bytes());
-                    xrel.extend(3u16.to_le_bytes());
-                    xdata.extend(addend.to_le_bytes());
-                    if next != u32::MAX {
-                        xdata.extend(next.to_le_bytes());
-                    }
-                };
-                entry(handler, 0, scope.ranges.len() as u32);
-                for &(begin, end, index) in &scope.ranges {
-                    entry(symbol, begin, u32::MAX);
-                    entry(symbol, end, u32::MAX);
-                    entry(symbol, scope.thunks[index], 0);
-                }
-            }
-            for (target, addend) in [(symbol, 0), (symbol, len), (info, unwind)] {
-                fixups.extend((pdata.len() as u32).to_le_bytes());
-                fixups.extend(target.to_le_bytes());
-                fixups.extend(3u16.to_le_bytes()); // IMAGE_REL_AMD64_ADDR32NB
-                pdata.extend(addend.to_le_bytes());
-            }
-        }
-        sections.push((b".pdata", &pdata, &fixups, 0x40300040));
-        sections.push((b".xdata", &xdata, &xrel, 0x40300040));
     }
-    let mut header = vec![0u8; (20 + 40 * sections.len()).next_multiple_of(16)];
-    header[..4].copy_from_slice(&[0x64, 0x86, sections.len() as u8, 0]);
-    header[12..16].copy_from_slice(&((symbols.len() / 18) as u32).to_le_bytes());
-    let mut pos = header.len() as u32;
-    for (h, &(name, bytes, relocs, flags)) in header[20..]
-        .as_chunks_mut::<40>()
-        .0
-        .iter_mut()
-        .zip(&sections)
+    let mut request = Vec::new();
+    for v in [
+        u32::try_from(text.len()).map_err(|_| Error::other("text section too large"))?,
+        info,
+        sites.calls.len() as u32,
+        sites.panics.len() as u32,
+        frames.len() as u32,
+        handlers,
+        ranges.len() as u32,
+    ]
+    .iter()
+    .chain(sites.calls.as_flattened())
+    .chain(sites.panics.as_flattened())
+    .chain(descriptors.as_flattened())
+    .chain(ranges.as_flattened())
     {
-        h[..name.len()].copy_from_slice(name);
-        h[16..20].copy_from_slice(&(bytes.len() as u32).to_le_bytes());
-        h[20..24].copy_from_slice(&pos.to_le_bytes());
-        pos += bytes.len() as u32;
-        if !relocs.is_empty() {
-            let count = u16::try_from(relocs.len() / 10)
-                .ok()
-                .filter(|&n| n != u16::MAX)
-                .ok_or(Error::other("COFF relocation limit"))?;
-            h[24..28].copy_from_slice(&pos.to_le_bytes());
-            h[32..34].copy_from_slice(&count.to_le_bytes());
-            pos += relocs.len() as u32;
-        }
-        h[36..40].copy_from_slice(&flags.to_le_bytes());
+        request.extend(v.to_le_bytes());
     }
-    header[8..12].copy_from_slice(&pos.to_le_bytes());
+    input.write_all(&request)?;
+    drop(input);
+    child.stdout = Some(pipe);
+    let output = child.wait_with_output()?;
+    if !output.status.success() {
+        return Err(Error::other("CUDA COFF generation failed"));
+    }
+    let tables = output.stdout.as_slice();
+    let (header, sections, extra) = if frames.is_empty() {
+        (64, 1, 0)
+    } else {
+        (
+            144,
+            3,
+            42 * frames.len() + 8 + 16 * (handlers as usize + ranges.len()) + 10 * xrefs,
+        )
+    };
+    if tables.len() != header + 10 * (sites.calls.len() + 3 * sites.panics.len()) + extra
+        || tables[..4] != [0x64, 0x86, sections, 0]
+        || word(&mut &tables[8..])? != tables.len() + text.len()
+        || word(&mut &tables[12..])? != symbols.len() / 18
+        || word(&mut &tables[36..])? != text.len()
+        || word(&mut &tables[40..])? != header
+    {
+        return Err(Error::other("invalid CUDA COFF tables"));
+    }
     let size = strings.len() as u32;
     strings[..4].copy_from_slice(&size.to_le_bytes());
     let mut out = std::fs::File::create_new(path)?;
-    out.write_all(&header)?;
-    for (_, bytes, relocs, _) in sections {
+    for bytes in [
+        &tables[..header],
+        &text,
+        &tables[header..],
+        &symbols,
+        &strings,
+    ] {
         out.write_all(bytes)?;
-        out.write_all(relocs)?;
     }
-    out.write_all(&symbols)?;
-    out.write_all(&strings)?;
     eprintln!("GPUIR CUDA leaves={}", batch.len() - frames.len());
     if !frames.is_empty() {
         eprintln!("GPUIR CUDA frames={}", frames.len());
