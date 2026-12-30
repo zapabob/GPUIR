@@ -21,6 +21,7 @@ fn check(dir: &Path, uuid: &str, name: &str, arch: &str) -> Result<()> {
         ("kernels", "backend", 5),
         ("recurrences", "recurrences", 5),
         ("scalars", "scalars", 40),
+        ("conversions", "conversions", 16),
         ("records", "records", 5),
         ("layout", "layout", 3),
         ("features", "features", 12),
@@ -101,6 +102,7 @@ fn check(dir: &Path, uuid: &str, name: &str, arch: &str) -> Result<()> {
             "futures" => 5,
             "features" | "features_abort" => 3,
             "scalars" => 1,
+            "conversions" => 9,
             "wide" => 30,
             _ => 0,
         };
@@ -169,6 +171,7 @@ fn check(dir: &Path, uuid: &str, name: &str, arch: &str) -> Result<()> {
             "guards_abort"=>"65536 guard cases under abort passed",
             "checked" => "147 arithmetic",
             "integer_checks" => "558 signed",
+            "conversions" => "65536 conversion cases and one caught conversion panic passed",
             _ => "65536",
         };
         if !verdict.contains(expected) {

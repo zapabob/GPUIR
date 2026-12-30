@@ -151,7 +151,9 @@ pub fn unit(tcx: TyCtxt<'_>) -> Result<crate::bridge::Unit, String> {
             }
             if !did.is_local()
                 || !matches!(instance.def, ty::InstanceKind::Item(_))
-                || (!destructor && !matches!(tcx.def_kind(did), rustc_hir::def::DefKind::Fn))
+                || (!destructor
+                    && !matches!(tcx.def_kind(did), rustc_hir::def::DefKind::Fn)
+                    && !(strict && matches!(tcx.def_kind(did), rustc_hir::def::DefKind::AssocFn)))
             {
                 return Err(format!("unsupported mono item {instance:?}"));
             }

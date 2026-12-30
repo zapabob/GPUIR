@@ -128,9 +128,11 @@ The test checks all 65,534 synthetic relocation records at the supported limit. 
 
 The development back end accepts `Option<T>` and `Result<T, E>` arguments and return values with 32-bit and 64-bit integer payloads. For `Result<u64, i32>` and `Result<u32, i64>`, the pinned compiler passes a pointer. GPUIR uses rustc’s field offsets and reads only the active variant. Equal-width payloads use a register pair or the corresponding stack slots.
 
-The [scalar tests](tests/native/scalars.rs) cover pattern matching, propagation of the first error with `?`, signed error widening from `i32` to `i64` and a mixed-width argument in the seventh ABI slot. The [examples](examples/scalars.rs) rely on inlined integer conversions. Arbitrary user-defined error conversions and 128-bit payloads remain outside this path.
+The [scalar tests](tests/native/scalars.rs) cover pattern matching, propagation of the first error with `?`, signed error widening from `i32` to `i64` and a mixed-width argument in the seventh ABI slot.
 
-The development suite checks 170 distinct functions per card, counting each panic strategy only once. These additions are not in the 0.8.0 archive.
+The [conversion examples](examples/conversions.rs) use local implementations of `From` and `Add`, an inherent method and two implementations of a generic function’s trait bound. GPUIR resolves each static call to its concrete implementation. The [tests](tests/native/conversions.rs) check inlined and separately compiled conversions, including a panic caught by the caller. This path accepts `#[repr(transparent)]` wrappers with a single 32-bit or 64-bit integer field and no destructor. Multi-field errors and 128-bit payloads remain outside this path.
+
+The development suite checks 186 distinct functions per card, counting each panic strategy only once. These additions are not in the 0.8.0 archive.
 
 After building the compiler, run the following in Command Prompt. Use an existing NVMe directory without spaces. The [runner](bench/strata.rs) reads the helper's Git tree from [Strata at 4b6a340d7](https://github.com/zapabob/Strata/tree/4b6a340d757d344969846df129b417b51636f44d/terminal/crates/strata-gguf-preflight). Your local clone must contain that tree. The checkout stays untouched.
 

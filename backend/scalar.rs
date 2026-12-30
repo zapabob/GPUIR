@@ -533,7 +533,29 @@ fn wide_leaf(body: &Body<'_>, bb: &BasicBlockData<'_>) -> Option<Vec<u32>> {
     Some(plan)
 }
 
-fn integer_word(t: ty::Ty<'_>) -> bool {
+// Only flatten an explicit ABI guarantee. A wrapper with drop glue or a
+// second field needs the full aggregate and ownership paths.
+fn word_base<'tcx>(tcx: TyCtxt<'tcx>, t: ty::Ty<'tcx>) -> ty::Ty<'tcx> {
+    if let ty::Adt(def, _) = t.kind() {
+        if def.is_struct() && def.repr().transparent() && def.destructor(tcx).is_none() {
+            let fields = &def.non_enum_variant().fields;
+            if fields.len() == 1 {
+                let env = ty::TypingEnv::fully_monomorphized();
+                let Ok(layout) = tcx.layout_of(env.as_query_input(t)) else {
+                    return t;
+                };
+                let inner = layout.field(&ty::layout::LayoutCx::new(tcx, env), 0).ty;
+                if inner.is_integral() && matches!(flags(inner), Some(0 | 0x100 | 0x200 | 0x300)) {
+                    return inner;
+                }
+            }
+        }
+    }
+    t
+}
+
+fn integer_word<'tcx>(tcx: TyCtxt<'tcx>, t: ty::Ty<'tcx>) -> bool {
+    let t = word_base(tcx, t);
     t.is_integral() && matches!(flags(t), Some(0 | 0x100 | 0x200 | 0x300))
 }
 
@@ -541,7 +563,7 @@ pub fn tagged_word<'tcx>(tcx: TyCtxt<'tcx>, t: ty::Ty<'tcx>) -> bool {
     let ty::Adt(def, args) = t.kind() else {
         return false;
     };
-    let word = |i| integer_word(args.type_at(i));
+    let word = |i| integer_word(tcx, args.type_at(i));
     (tcx.is_diagnostic_item(rustc_span::sym::Option, def.did()) && word(0))
         || (tcx.is_diagnostic_item(rustc_span::sym::Result, def.did()) && word(0) && word(1))
 }
@@ -551,7 +573,7 @@ pub fn tagged_word<'tcx>(tcx: TyCtxt<'tcx>, t: ty::Ty<'tcx>) -> bool {
 fn residual<'tcx>(tcx: TyCtxt<'tcx>, t: ty::Ty<'tcx>) -> bool {
     matches!(t.kind(),ty::Adt(def,args)
         if tcx.is_diagnostic_item(rustc_span::sym::Result,def.did())
-        && args.type_at(0).is_never() && integer_word(args.type_at(1)))
+        && args.type_at(0).is_never() && integer_word(tcx,args.type_at(1)))
 }
 
 // Folded enum constants may leave the payload of None uninitialised.
@@ -596,7 +618,7 @@ pub fn indirect_results<'tcx>(
     for (i, mode) in modes.iter().enumerate() {
         let t = body.local_decls[Local::from_usize(i)].ty;
         match mode {
-            PassMode::Direct(_) if integer_word(t) || t.is_bool() => continue,
+            PassMode::Direct(_) if integer_word(tcx, t) || t.is_bool() => continue,
             PassMode::Pair(..) if tagged_word(tcx, t) => continue,
             PassMode::Indirect { .. } if tagged_word(tcx, t) => {}
             _ => return None,
@@ -624,7 +646,8 @@ pub fn indirect_results<'tcx>(
         slots[0] |= 16 | (l.fields.offset(tag_field.index()).bytes() as u32) << 8;
         for (v, _) in variants.iter_enumerated() {
             let offset = l.for_variant(&cx, v).fields.offset(0).bytes();
-            slots[v.index() + 1] |= memory_width(args.type_at(v.index()))? | (offset as u32) << 8;
+            slots[v.index() + 1] |=
+                memory_width(word_base(tcx, args.type_at(v.index())))? | (offset as u32) << 8;
         }
         fields[i] = Some(slots);
     }
@@ -727,7 +750,7 @@ fn translate<'tcx>(
             {
                 let br = args.type_at(0);
                 if locals >= 60
-                    || !integer_word(args.type_at(1))
+                    || !integer_word(tcx, args.type_at(1))
                     || !(residual(tcx, br)
                         || matches!(br.kind(),ty::Adt(d,a)
                     if tcx.is_diagnostic_item(rustc_span::sym::Option,d.did()) && a.type_at(0).is_never()))
@@ -794,14 +817,21 @@ fn translate<'tcx>(
             // Optimised Range::next can retain a Some payload without a tag test.
             continue;
         } else {
-            flags(decl.ty)?;
+            flags(word_base(tcx, decl.ty))?;
         }
     }
-    let mode = |x: &Operand<'tcx>| flags(x.ty(&body.local_decls, tcx));
+    let mode = |x: &Operand<'tcx>| flags(word_base(tcx, x.ty(&body.local_decls, tcx)));
     let place = |p: Place<'tcx>| {
         let i = p.local.index();
         match p.projection[..] {
             [] if !tagged_arg(i) && flow[i].is_none() => Some(i as u32),
+            [ProjectionElem::Field(f, _)]
+                if f.index() == 0
+                    && word_base(tcx, body.local_decls[p.local].ty)
+                        != body.local_decls[p.local].ty =>
+            {
+                Some(i as u32)
+            }
             [ProjectionElem::Downcast(_, _), ProjectionElem::Field(f, _)]
                 if flow[i].is_some() && f.index() == 0 =>
             {
@@ -1113,6 +1143,12 @@ fn translate<'tcx>(
                     );
                 }
                 Rvalue::Aggregate(kind, fields) if fields.len() == 1 => {
+                    let t = pair.0.ty(&body.local_decls, tcx).ty;
+                    if word_base(tcx, t) != t {
+                        let x = &fields.raw[0];
+                        emit(1 | mode(x)?, d, value(x)?, zero);
+                        continue;
+                    }
                     let AggregateKind::Adt(def, v, ..) = **kind else {
                         return None;
                     };
@@ -1203,6 +1239,32 @@ fn translate<'tcx>(
         {
             return None;
         }
+        // A trait declaration can be external while its concrete implementation
+        // belongs to this crate. Dispatch on the resolved item, not the trait name.
+        let env = ty::TypingEnv::fully_monomorphized();
+        let local_call = match &bb.terminator.kind {
+            TerminatorKind::Call {
+                func: Operand::Constant(f),
+                target: Some(_),
+                ..
+            } => match f.const_.ty().kind() {
+                ty::FnDef(did, types)
+                    if matches!(tcx.def_kind(did), rustc_hir::def::DefKind::AssocFn)
+                        || (did.is_local()
+                            && matches!(tcx.def_kind(did), rustc_hir::def::DefKind::Fn)) =>
+                {
+                    ty::Instance::try_resolve(tcx, env, did, types.skip_binder())
+                        .ok()
+                        .flatten()
+                        .filter(|inst| {
+                            inst.def_id().is_local()
+                                && matches!(inst.def, ty::InstanceKind::Item(_))
+                        })
+                }
+                _ => None,
+            },
+            _ => None,
+        };
         match &bb.terminator.kind {
             TerminatorKind::Drop {
                 place,
@@ -1351,20 +1413,15 @@ fn translate<'tcx>(
                 target: Some(to),
                 unwind,
                 ..
-            } if !matches!(unwind, UnwindAction::Terminate(_))
-                && matches!(f.const_.ty().kind(),ty::FnDef(id,_) if id.is_local() && matches!(tcx.def_kind(id),rustc_hir::def::DefKind::Fn)) =>
-            {
-                let ty::FnDef(did, types) = f.const_.ty().kind() else {
+            } if !matches!(unwind, UnwindAction::Terminate(_)) && local_call.is_some() => {
+                let ty::FnDef(did, _) = f.const_.ty().kind() else {
                     return None;
                 };
-                let env = ty::TypingEnv::fully_monomorphized();
-                let inst = ty::Instance::try_resolve(tcx, env, did, types.skip_binder()).ok()??;
-                if !matches!(inst.def, ty::InstanceKind::Item(_))
-                    || !matches!(
-                        tcx.fn_sig(did).skip_binder().skip_binder().abi(),
-                        rustc_abi::ExternAbi::Rust
-                    )
-                {
+                let inst = local_call?;
+                if !matches!(
+                    tcx.fn_sig(did).skip_binder().skip_binder().abi(),
+                    rustc_abi::ExternAbi::Rust
+                ) {
                     return None;
                 }
                 let callee = inst
@@ -1377,7 +1434,7 @@ fn translate<'tcx>(
                 if callee.arg_count != args.len()
                     || callee
                         .args_iter()
-                        .any(|a| flags(callee.local_decls[a].ty).is_none())
+                        .any(|a| flags(word_base(tcx, callee.local_decls[a].ty)).is_none())
                 {
                     return None;
                 }
@@ -1385,9 +1442,15 @@ fn translate<'tcx>(
                 let target = tcx.symbol_name(inst).name.to_string();
                 if let Ok(index) = targets.binary_search(&target) {
                     if args.len() <= 4
-                        && matches!(flags(callee.return_ty()), Some(0 | 256 | 512 | 768))
+                        && matches!(
+                            flags(word_base(tcx, callee.return_ty())),
+                            Some(0 | 256 | 512 | 768)
+                        )
                         && callee.args_iter().all(|a| {
-                            matches!(flags(callee.local_decls[a].ty), Some(0 | 256 | 512 | 768))
+                            matches!(
+                                flags(word_base(tcx, callee.local_decls[a].ty)),
+                                Some(0 | 256 | 512 | 768)
+                            )
                         })
                     {
                         for (i, arg) in args.iter().enumerate() {
@@ -1429,7 +1492,7 @@ fn translate<'tcx>(
                     let op = t[0] & 255;
                     if op == 22 {
                         emit(
-                            1 | flags(callee.return_ty())?,
+                            1 | flags(word_base(tcx, callee.return_ty()))?,
                             place(*destination)?,
                             (base, 0),
                             zero,
@@ -1540,7 +1603,12 @@ fn translate<'tcx>(
                         emit(49, 0, (tag, 0), (0, 0));
                     }
                 } else {
-                    emit(22 | flags(body.return_ty())?, 0, (0, 0), zero)
+                    emit(
+                        22 | flags(word_base(tcx, body.return_ty()))?,
+                        0,
+                        (0, 0),
+                        zero,
+                    )
                 }
             }
             TerminatorKind::Unreachable => emit(50, 0, zero, zero),
