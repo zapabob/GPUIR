@@ -15,6 +15,22 @@
 
 Version 0.7.0 adds direct CUDA generation for selected calls, destructors, futures and aggregates. **Rust support is partial.** For instance, CUDA can generate the code that polls a future, but the application still polls it on the CPU. The [async example](examples/futures.rs) shows where the task suspends and which values it retains.
 
+## Run a batch of futures on CUDA (unreleased)
+
+After installing the pinned toolchain below, run `device-test.cmd` in Command Prompt on a machine with both test cards. This optional path generates a CUDA header alongside the Win64 library. The [example](examples/device_future.rs) takes two owned integers and performs arithmetic between zero, one or two suspension points.
+
+The [runner](bench/device.rs) compiles the header with nvcc. Each CUDA thread polls one task. The frame remains in device memory between launches. The host launches the next round and may supply a cancellation mask. Completed and cancelled tasks keep their final state. For each card the runner compares 65,539 tasks over four rounds with the [trace from ordinary rustc](tests/native/device_future.rs). It checks the Win64 library against the same trace. Logs and generated code are under `target\device`.
+
+To generate the header yourself, build the tools below, set `GPUIR_NATIVE` and `GPUIR_GPU_ONLY` as shown, then run these commands. Choose a fresh absolute output path each time.
+
+```bat
+set "GPUIR_CUDA_FUTURE=%CD%\target\task.cuh"
+call gpu-rustc.cmd --edition=2021 --crate-type=rlib -Cpanic=abort -Copt-level=2 -Clto=off -Ccodegen-units=1 -Coverflow-checks=no --out-dir target examples\device_future.rs
+set "GPUIR_CUDA_FUTURE="
+```
+
+The [CUDA driver](bench/device.cu) shows how to allocate tasks and launch `gpuir::start` and `gpuir::step`. Export requires a single concrete coroutine with one to three owned `u32` inputs and a `u32` result. The polling wrapper makes the resume function available to the compiler. The example uses a manually driven scheduler that revisits every pending task. Host wakers, I/O, borrowed inputs and destructors are outside this path. Cancelling a task discards its remaining computation.
+
 ## Build a library
 
 You need Windows x64, Rustup, Visual Studio 2022 Build Tools with the x64 C++ tools and Windows SDK, and an NVIDIA GPU. We tested CUDA Toolkit 13.5 with an RTX 3080 and an RTX 5060 Ti. The build targets `sm_86` and `sm_120`. If Visual Studio is installed outside its usual directory, use an x64 Native Tools command prompt.

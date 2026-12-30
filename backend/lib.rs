@@ -23,6 +23,7 @@ use std::{any::Any, fs, path::PathBuf, process::Command, sync::Arc};
 mod aggregate;
 mod bridge;
 mod cleanup;
+mod device_future;
 mod future;
 mod graph;
 mod lower;
@@ -77,7 +78,8 @@ impl CodegenBackend for Backend {
         let source = match lower::unit(tcx) {
             Ok(s) => s,
             Err(reason) => {
-                if !scalar::required()
+                if std::env::var_os("GPUIR_CUDA_FUTURE").is_none()
+                    && !scalar::required()
                     && !split::enabled()
                     && std::env::var("GPUIR_ALLOW_LLVM").as_deref() == Ok("1")
                 {
@@ -111,6 +113,12 @@ impl CodegenBackend for Backend {
         } else {
             None
         };
+        if let Some((path, code)) = source.device {
+            use std::io::Write;
+            std::fs::File::create_new(path)
+                .and_then(|mut f| f.write_all(code.as_bytes()))
+                .unwrap_or_else(|e| tcx.sess.dcx().fatal(format!("CUDA future export: {e}")));
+        }
         let bridge = if source.rust.is_empty() {
             None
         } else {

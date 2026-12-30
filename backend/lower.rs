@@ -12,6 +12,11 @@ use rustc_structures::CrateType;
 use rustc_target::callconv::PassMode;
 
 pub fn unit(tcx: TyCtxt<'_>) -> Result<crate::bridge::Unit, String> {
+    let mut device = crate::device_future::Export::default();
+    let destination = std::env::var_os("GPUIR_CUDA_FUTURE");
+    if destination.is_some() && !crate::scalar::required() {
+        return Err("CUDA future export requires GPUIR_GPU_ONLY=1".into());
+    }
     let split = crate::split::enabled();
     let strict = crate::scalar::required();
     if strict
@@ -79,7 +84,13 @@ pub fn unit(tcx: TyCtxt<'_>) -> Result<crate::bridge::Unit, String> {
             let did = instance.def_id();
             if strict {
                 let internal = matches!(data.linkage, rustc_attr_ir::Linkage::Internal);
-                if let Some(action) = crate::future::lower(tcx, *instance, internal, &targets)? {
+                if let Some(action) = crate::future::lower(
+                    tcx,
+                    *instance,
+                    internal,
+                    &targets,
+                    destination.as_ref().map(|_| &mut device),
+                )? {
                     let name = tcx.symbol_name(*instance).name.to_string();
                     match action {
                         crate::future::Action::Identity => {}
@@ -288,6 +299,11 @@ pub fn unit(tcx: TyCtxt<'_>) -> Result<crate::bridge::Unit, String> {
             }
         }
     }
+    if let Some(path) = destination {
+        let path = std::path::PathBuf::from(path);
+        let cuda = device.generate(&unit.native, &path)?;
+        unit.device = Some((path, cuda));
+    }
     Ok(unit)
 }
 
@@ -381,6 +397,7 @@ fn emit_unit(
         rust.push_str(&format!("fn raise_failure(code:usize)->!{{match code{{{cases}_=>panic!(\"invalid GPUIR failure code\")}}}}"));
     }
     Ok(crate::bridge::Unit {
+        device: None,
         native,
         only_native: source.is_empty(),
         c: declarations + &source,

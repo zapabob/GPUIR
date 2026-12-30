@@ -9,6 +9,7 @@ use std::{
 };
 
 pub struct Unit {
+    pub device: Option<(PathBuf, String)>,
     pub native: crate::native::Batch,
     pub only_native: bool,
     pub c: String,

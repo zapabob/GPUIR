@@ -90,6 +90,7 @@ pub fn lower<'t>(
     inst: ty::Instance<'t>,
     internal: bool,
     targets: &[String],
+    export: Option<&mut crate::device_future::Export<'t>>,
 ) -> Result<Option<Action>, String> {
     let lang = tcx.lang_items();
     let id = inst.def_id();
@@ -189,6 +190,46 @@ pub fn lower<'t>(
     } else {
         b
     };
+    if let Some(device) = export {
+        let name = tcx.symbol_name(inst).name.to_string();
+        match kind {
+            Kind::Construct if abi.args.iter().all(|a| a.layout.ty == tcx.types.u32) => {
+                let layout = tcx
+                    .layout_of(env.as_query_input(frame))
+                    .map_err(|_| "CUDA frame layout")?;
+                // A coroutine has glue even if every saved value is trivial.
+                let cx = ty::layout::LayoutCx::new(tcx, env);
+                let Variants::Multiple { variants, .. } = &layout.variants else {
+                    return Err("missing CUDA states".into());
+                };
+                for (v, _) in variants.iter_enumerated() {
+                    let state = layout.for_variant(&cx, v);
+                    for i in 0..state.fields.count() {
+                        let t = state.field(&cx, i).ty;
+                        if t.needs_drop(tcx, env) || !matches!(word(tcx, t), Some(16 | 48)) {
+                            return Err(format!("unsupported saved CUDA field {t:?}"));
+                        }
+                    }
+                }
+                let bytes = layout.size.bytes();
+                device.constructors.push((name, frame, bytes));
+            }
+            Kind::Cancel
+                if !b.basic_blocks.iter().any(|bb| {
+                    matches!(
+                        bb.terminator.kind,
+                        TerminatorKind::Drop { .. } | TerminatorKind::Call { .. }
+                    )
+                }) => {}
+            Kind::Resume => device.polls.push((name, frame)),
+            Kind::Child => device
+                .children
+                .insert(name)
+                .then_some(())
+                .ok_or("duplicate child")?,
+            _ => return Err("CUDA futures require owned u32 inputs and no drop glue".into()),
+        }
+    }
     compile(tcx, b, kind, frame, targets)
         .map(|p| Some(Action::Emit(p)))
         .ok_or_else(|| format!("unsupported async MIR for {inst:?}"))
@@ -722,6 +763,38 @@ fn compile<'t>(
         }
         ops[keep] = ops[i];
         keep += 1;
+    }
+    // A fall-through label with no incoming branch consumes an instruction
+    // without changing control flow. Preserve entry and every branch target.
+    if keep > 96 {
+        let mut used = [false; 32];
+        used[0] = true;
+        for op in &ops[..keep] {
+            if matches!(op[0], 20 | 21 | 26) {
+                used[op[1] as usize] = true;
+            }
+        }
+        let mut remap = [0; 32];
+        count = 0;
+        for (i, &live) in used.iter().enumerate() {
+            if live {
+                remap[i] = count;
+                count += 1;
+            }
+        }
+        let mut next = 0;
+        for i in 0..keep {
+            let mut op = ops[i];
+            if op[0] == 0 && !used[op[1] as usize] {
+                continue;
+            }
+            if matches!(op[0], 0 | 20 | 21 | 26) {
+                op[1] = remap[op[1] as usize];
+            }
+            ops[next] = op;
+            next += 1;
+        }
+        keep = next;
     }
     stream.truncate(5 + keep * 8);
     stream[3] = count;
