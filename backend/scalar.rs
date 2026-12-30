@@ -83,7 +83,7 @@ pub fn forwarded<'tcx>(tcx: TyCtxt<'tcx>, body: &Body<'tcx>) -> Option<String> {
     let ty::FnDef(did, types) = func.const_.ty().kind() else {
         return None;
     };
-    if !did.is_local() {
+    if !did.is_local() && Some(did) != tcx.lang_items().future_poll_fn() {
         return None;
     }
     let callee = ty::Instance::try_resolve(

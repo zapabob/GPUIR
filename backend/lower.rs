@@ -77,6 +77,18 @@ pub fn unit(tcx: TyCtxt<'_>) -> Result<crate::bridge::Unit, String> {
                 return Err("static or global assembly".into());
             };
             let did = instance.def_id();
+            if strict {
+                let internal = matches!(data.linkage, rustc_attr_ir::Linkage::Internal);
+                if let Some(action) = crate::future::lower(tcx, *instance, internal, &targets)? {
+                    let name = tcx.symbol_name(*instance).name.to_string();
+                    match action {
+                        crate::future::Action::Identity => {}
+                        crate::future::Action::Emit(plan) => programs.push((name, plan)),
+                        crate::future::Action::Forward(target) => forwards.push((name, target)),
+                    }
+                    continue;
+                }
+            }
             if strict
                 && matches!(data.linkage, rustc_attr_ir::Linkage::Internal)
                 && matches!(instance.def,ty::InstanceKind::Shim(ty::ShimKind::DropGlue(_,Some(t))) if crate::cleanup::method(tcx,t).is_some())
@@ -251,7 +263,7 @@ pub fn unit(tcx: TyCtxt<'_>) -> Result<crate::bridge::Unit, String> {
             continue;
         }
         for op in program[5..].as_chunks_mut::<8>().0 {
-            if matches!(op[0], 40 | 42 | 43) {
+            if matches!(op[0], 40 | 42 | 43 | 48) {
                 let name = targets.get(op[7] as usize).ok_or("bad call index")?;
                 op[7] = *indices.get(name).ok_or("missing direct call target")?;
             }

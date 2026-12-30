@@ -63,9 +63,16 @@ impl Sites {
                 }
                 continue;
             }
-            if matches!(op, 40 | 42 | 43) {
+            if matches!(op, 40 | 42 | 43 | 48) {
                 let off = read_word(data)? as usize;
-                let opcode = if op == 43 { 0xe9 } else { 0xe8 };
+                let opcode = if op == 43 || op == 48 { 0xe9 } else { 0xe8 };
+                if op == 48 {
+                    if off < 22 || code.get(off - 22..off - 19) != Some(&[0x48, 0x8b, 0x8a]) {
+                        return Err(Error::other("bad coroutine cleanup handler"));
+                    }
+                    scope.thunk = off as u32 - 22;
+                    scope.thunks[0] = scope.thunk;
+                }
                 if op == 43 {
                     let index = pair[1][6] as usize;
                     if index >= 3
@@ -153,6 +160,8 @@ impl Sites {
                 45 => lang.panic_const_neg_overflow(),
                 46 => lang.panic_const_shl_overflow(),
                 47 => lang.panic_const_shr_overflow(),
+                48 => lang.panic_const_async_fn_resumed(),
+                49 => lang.panic_const_async_fn_resumed_panic(),
                 _ => None,
             }
             .ok_or(Error::other("missing panic lang item"))?;

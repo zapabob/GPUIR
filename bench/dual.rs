@@ -28,7 +28,9 @@ fn check(dir: &Path, uuid: &str, name: &str, arch: &str) -> Result<()> {
         ("wide", "wide", 7),
         ("callbacks", "callbacks", 7),
         ("guards", "guards", 6),
+        ("futures", "futures", 8),
         ("guards_abort", "guards", 6),
+        ("unsupported_future", "", 0),
         ("unsupported_drop", "", 0),
         ("unsupported", "", 0),
     ] {
@@ -69,7 +71,9 @@ fn check(dir: &Path, uuid: &str, name: &str, arch: &str) -> Result<()> {
         fs::write(dir.join(format!("{case}.log")), &log)?;
         if count == 0 {
             if result.status.success()
-                || !log.contains(if case == "unsupported_drop" {
+                || !log.contains(if case == "unsupported_future" {
+                    "unsupported poll layout"
+                } else if case == "unsupported_drop" {
                     "unsupported destructor body"
                 } else {
                     "unsupported type u128"
@@ -85,6 +89,7 @@ fn check(dir: &Path, uuid: &str, name: &str, arch: &str) -> Result<()> {
         let frames = match case {
             "guards" | "guards_abort" => 4,
             "callbacks" => count,
+            "futures" => 5,
             "features" | "features_abort" => 3,
             "scalars" => 1,
             _ => 0,
@@ -140,6 +145,7 @@ fn check(dir: &Path, uuid: &str, name: &str, arch: &str) -> Result<()> {
         }
         let verdict = String::from_utf8(run.stdout)?;
         let expected = match case {
+            "futures"=>"65536 async inputs, two suspensions, wake counts, cancellation and panic cleanup passed",
             "callbacks" => "65536 callback, virtual and recursive cases, four caught panics and four guard drops passed",
             "guards"=>"65536 guard cases and six unwind paths passed",
             "guards_abort"=>"65536 guard cases under abort passed",

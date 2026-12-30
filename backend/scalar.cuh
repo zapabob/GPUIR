@@ -93,6 +93,14 @@ __device__ void scalar(Plan p,const unsigned* stream) {
                 if (op==45) byte(0x90);
                 sites[site_count++]=size;continue;
             }
+            if (op==48) {
+                // The pinned task lives in the first argument's home slot.
+                // Poison it before transferring control to the saved guard's Drop.
+                emit(0x48,0x8b,0x8a);imm(120+16);
+                emit(0xc6,0x81);imm(s[4]);byte(2);
+                emit(0x48,0x81,0xc1);imm(s[5]);
+                byte(0xe9);sites[site_count++]=size;imm(0);continue;
+            }
             if (op==43) {
                 // The termination handler receives the establisher frame in RDX.
                 emit(0x48,0x8d,0x4a,96+8*s[6],0xe9);
@@ -120,6 +128,7 @@ __device__ void scalar(Plan p,const unsigned* stream) {
                 continue;
             }
             load_slot(s[2],0,s+4);
+            if (op==47) {emit(0x48,0x8b,0x80);imm(s[6]);store_slot(d,0);continue;}
             if (op==41) {emit(0x48,0x89,0x44,0x24,96+8*s[6]);continue;}
             if (op==39) {
                 emit(0x48,0x89,0x44,0x24,8*s[6]);continue;
@@ -180,7 +189,9 @@ __device__ void scalar(Plan p,const unsigned* stream) {
                 if (op==23) store_slot(d,0);
                 continue;
             }
-            if (op==22) {
+            if (op==22 || op==46) {
+                // Rust's Poll<u32> uses EAX for the tag and EDX for the payload.
+                if (op==46) {load_slot(s[3],1,s+6);emit(0x89,0xca);}
                 if (s[0]&1024) emit(0x66,0x48,0x0f,0x6e,0xc0);
                 if(frame) emit(0x48,0x83,0xc4,frame);
                 byte(0xc3);continue;
