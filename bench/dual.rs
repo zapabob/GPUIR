@@ -33,6 +33,8 @@ fn check(dir: &Path, uuid: &str, name: &str, arch: &str) -> Result<()> {
         ("guards", "guards", 6),
         ("futures", "futures", 8),
         ("aggregates", "aggregates", 20),
+        ("faults", "faults", 11),
+        ("unsupported_arms", "", 0),
         ("unsupported_aggregate", "", 0),
         ("unsupported_result", "", 0),
         ("guards_abort", "guards", 6),
@@ -78,7 +80,10 @@ fn check(dir: &Path, uuid: &str, name: &str, arch: &str) -> Result<()> {
         if count == 0 {
             if result.status.success()
                 || !log.contains(
-                    if matches!(case, "unsupported_aggregate" | "unsupported_result") {
+                    if matches!(
+                        case,
+                        "unsupported_aggregate" | "unsupported_result" | "unsupported_arms"
+                    ) {
                         "unsupported aggregate ABI or MIR"
                     } else if case == "unsupported_future" {
                         "unsupported poll layout"
@@ -165,6 +170,7 @@ fn check(dir: &Path, uuid: &str, name: &str, arch: &str) -> Result<()> {
         let verdict = String::from_utf8(run.stdout)?;
         let expected = match case {
             "aggregates"=>"65536 by-value aggregate cases passed",
+            "faults"=>"65536 compound error cases passed",
             "futures"=>"65536 async inputs, two suspensions, wake counts, cancellation and panic cleanup passed",
             "callbacks" => "65536 callback, virtual and recursive cases, four caught panics and four guard drops passed",
             "guards"=>"65536 guard cases and six unwind paths passed",

@@ -13,9 +13,11 @@ use rustc_target::callconv::PassMode;
 
 type Value = (u32, u64);
 const ZERO: Value = (255, 0);
-#[derive(Default)]
+#[derive(Clone, Default)]
 struct Node {
     tag: Option<Box<Node>>,
+    // An enum such as Result<!, E> carries no physical discriminant.
+    single: Option<usize>,
     // A single invalid scalar value encodes the otherwise empty variant.
     niche: Option<(usize, u64)>,
     discriminant: u64,
@@ -55,6 +57,21 @@ impl Node {
         match l.ty.kind() {
             ty::Adt(def, _) if def.is_enum() && def.destructor(cx.calc.cx).is_none() => {
                 use rustc_abi::{Primitive, TagEncoding, Variants};
+                if let Variants::Single { index } = &l.variants {
+                    let count = def.variants().len();
+                    *budget = budget.checked_sub(count)?;
+                    n.single = Some(index.index());
+                    n.fields.resize_with(count, Self::default);
+                    let arm = n.fields.get_mut(index.index())?;
+                    arm.discriminant = def
+                        .discriminant_for_variant(cx.calc.cx, *index)
+                        .val
+                        .try_into()
+                        .ok()?;
+                    let variant = l.for_variant(cx, *index);
+                    arm.fields = Self::layout_fields(cx, variant, offset, l.size.bytes(), budget)?;
+                    return Some(n);
+                }
                 let Variants::Multiple {
                     tag,
                     tag_field,
@@ -118,16 +135,8 @@ impl Node {
                     if n.niche.is_some() && payload.discriminant != v.index() as u64 {
                         return None;
                     }
-                    for i in 0..variant.fields.count() {
-                        let off = variant.fields.offset(i).bytes();
-                        let field = variant.field(cx, i);
-                        if off.checked_add(field.size.bytes())? > l.size.bytes() {
-                            return None;
-                        }
-                        payload
-                            .fields
-                            .push(Self::layout(cx, field, offset + off, budget)?);
-                    }
+                    payload.fields =
+                        Self::layout_fields(cx, variant, offset, l.size.bytes(), budget)?;
                     n.fields.push(payload);
                 }
                 return Some(n);
@@ -137,19 +146,29 @@ impl Node {
             ty::Tuple(..) | ty::Array(..) => {}
             _ => return None,
         }
+        n.fields = Self::layout_fields(cx, l, offset, l.size.bytes(), budget)?;
+        (!n.fields.is_empty()).then_some(n)
+    }
+    fn layout_fields<'t>(
+        cx: &LayoutCx<'t>,
+        l: TyAndLayout<'t>,
+        offset: u64,
+        container: u64,
+        budget: &mut usize,
+    ) -> Option<Vec<Self>> {
         if l.fields.count() > *budget {
             return None;
         }
+        let mut fields = Vec::with_capacity(l.fields.count());
         for i in 0..l.fields.count() {
             let child = l.field(cx, i);
             let off = l.fields.offset(i).bytes();
-            if off.checked_add(child.size.bytes())? > l.size.bytes() {
+            if off.checked_add(child.size.bytes())? > container {
                 return None;
             }
-            n.fields
-                .push(Self::layout(cx, child, offset + off, budget)?);
+            fields.push(Self::layout(cx, child, offset.checked_add(off)?, budget)?);
         }
-        (!n.fields.is_empty()).then_some(n)
+        Some(fields)
     }
     fn leaves(&mut self, f: &mut impl FnMut(&mut Self) -> Option<()>) -> Option<()> {
         if let Some(tag) = &mut self.tag {
@@ -167,6 +186,9 @@ impl Node {
         Some(())
     }
     fn write_tag(&self, index: usize, out: &mut Stream) -> Option<()> {
+        if let Some(only) = self.single {
+            return (index == only).then_some(());
+        }
         let tag = self.tag.as_ref()?;
         let bits = if let Some((empty, value)) = self.niche {
             if index != empty {
@@ -179,8 +201,38 @@ impl Node {
         out.mov(tag, (255, bits));
         Some(())
     }
-    fn contains_enum(&self) -> bool {
-        self.tag.is_some() || self.fields.iter().any(Node::contains_enum)
+    fn is_enum(&self) -> bool {
+        self.tag.is_some() || self.single.is_some()
+    }
+    fn local_slots(&mut self, fresh: &mut impl FnMut() -> Option<u32>) -> Option<()> {
+        if self.width != 0 {
+            self.slot = fresh()?;
+        }
+        for field in &mut self.fields {
+            field.local_slots(fresh)?;
+        }
+        if let Some(tag) = &mut self.tag {
+            if let Some((empty, _)) = self.niche {
+                // The niche is the payload field itself. Keep that alias when
+                // moving from an indirect argument into virtual registers.
+                let mut alias = None;
+                self.fields
+                    .get_mut(1usize.checked_sub(empty)?)?
+                    .leaves(&mut |v| {
+                        if v.offset == tag.offset
+                            && v.width == tag.width
+                            && alias.replace(v.slot).is_some()
+                        {
+                            return None;
+                        }
+                        Some(())
+                    })?;
+                tag.slot = alias?;
+            } else {
+                tag.slot = fresh()?;
+            }
+        }
+        Some(())
     }
     fn pair(&self) -> Option<(&Node, &Node)> {
         let [a, b] = self.fields.as_slice() else {
@@ -198,14 +250,49 @@ impl Node {
         self.fields.is_empty().then_some(self.slot)
     }
     fn transfer(&self, src: &Node, out: &mut Stream) -> Option<()> {
-        if self.tag.is_some()
-            || src.tag.is_some()
+        if self.single != src.single
+            || self.tag.is_some() != src.tag.is_some()
             || self.fields.len() != src.fields.len()
             || self.width != src.width
         {
             return None;
         }
-        if self.fields.is_empty() {
+        if let Some(only) = self.single {
+            return self.fields.get(only)?.transfer(src.fields.get(only)?, out);
+        }
+        if let Some(tag) = &src.tag {
+            // Inactive arms can overlap and may contain uninitialised padding.
+            // Branch before loading any payload, even for a whole-enum move.
+            if self.niche != src.niche {
+                return None;
+            }
+            let end = out.label()?;
+            let arms = (0..self.fields.len())
+                .map(|_| out.label())
+                .collect::<Option<Vec<_>>>()?;
+            let branch = 21 | if tag.width == 32 { 256 } else { 0 };
+            if let Some((empty, invalid)) = self.niche {
+                if !self.fields.get(empty)?.fields.is_empty() {
+                    return None;
+                }
+                out.emit(branch, *arms.get(empty)?, (tag.slot, 0), (255, invalid));
+                out.emit(20, *arms.get(1usize.checked_sub(empty)?)?, ZERO, ZERO);
+            } else {
+                for (&arm, from) in arms.iter().zip(&src.fields) {
+                    out.emit(branch, arm, (tag.slot, 0), (255, from.discriminant));
+                }
+                out.emit(50, 0, ZERO, ZERO);
+            }
+            for (i, (to, from)) in self.fields.iter().zip(&src.fields).enumerate() {
+                out.emit(0, arms[i], ZERO, ZERO);
+                self.write_tag(i, out)?;
+                to.transfer(from, out)?;
+                out.emit(20, end, ZERO, ZERO);
+            }
+            out.emit(0, end, ZERO, ZERO);
+            return Some(());
+        }
+        if self.fields.is_empty() && self.width != 0 {
             out.mov(self, (src.slot, 0));
         }
         for (to, from) in self.fields.iter().zip(&src.fields) {
@@ -228,8 +315,12 @@ fn place<'a>(vars: &'a [Node], p: Place<'_>) -> Option<&'a Node> {
     let mut n = vars.get(p.local.index())?;
     for proj in p.projection {
         let index = match proj {
-            ProjectionElem::Downcast(_, v) if n.tag.is_some() => v.index(),
-            ProjectionElem::Field(f, _) if n.tag.is_none() => f.index(),
+            ProjectionElem::Downcast(_, v)
+                if n.is_enum() && n.single.is_none_or(|i| i == v.index()) =>
+            {
+                v.index()
+            }
+            ProjectionElem::Field(f, _) if !n.is_enum() => f.index(),
             ProjectionElem::ConstantIndex {
                 offset,
                 from_end: false,
@@ -257,6 +348,14 @@ fn value(vars: &[Node], op: &Operand<'_>) -> Option<Value> {
 }
 struct Stream(Vec<u32>);
 impl Stream {
+    fn label(&mut self) -> Option<u32> {
+        let next = self.0[3];
+        if next >= 32 {
+            return None;
+        }
+        self.0[3] += 1;
+        Some(next)
+    }
     fn emit(&mut self, op: u32, d: u32, (a, x): Value, (b, y): Value) {
         self.0.extend([
             op,
@@ -366,11 +465,7 @@ pub fn lower<'t>(tcx: TyCtxt<'t>, b: &Body<'t>, modes: &[&PassMode]) -> Option<V
                 }
             }
             Some(_) => return None,
-            None if n.contains_enum() => return None,
-            None => n.leaves(&mut |v| {
-                v.slot = fresh()?;
-                Some(())
-            })?,
+            None => n.local_slots(&mut fresh)?,
         }
         if argc > 4 {
             return None;
@@ -382,18 +477,13 @@ pub fn lower<'t>(tcx: TyCtxt<'t>, b: &Body<'t>, modes: &[&PassMode]) -> Option<V
             && b.basic_blocks.iter().any(|bb| {
                 bb.statements
                     .iter()
-                    .any(|s| matches!(&s.kind,StatementKind::Assign(a) if a.0.local.index()==i))
+                    .any(|s| matches!(&s.kind,StatementKind::Assign(a) if a.0.local.index()==i)
+                        || matches!(&s.kind,StatementKind::SetDiscriminant{place,..} if place.local.index()==i))
             })
         {
-            if n.contains_enum() {
-                return None;
-            }
-            n.leaves(&mut |v| {
-                let src = v.slot;
-                v.slot = fresh()?;
-                out.mov(v, (src, 0));
-                Some(())
-            })?;
+            let original=n.clone();
+            n.local_slots(&mut fresh)?;
+            n.transfer(&original,&mut out)?;
         }
         vars.push(n);
     }
@@ -411,6 +501,11 @@ pub fn lower<'t>(tcx: TyCtxt<'t>, b: &Body<'t>, modes: &[&PassMode]) -> Option<V
                     continue;
                 }
                 StatementKind::Assign(a) => a,
+                StatementKind::Intrinsic(intrinsic)
+                    if matches!(**intrinsic, NonDivergingIntrinsic::Assume(_)) =>
+                {
+                    continue
+                }
                 StatementKind::StorageLive(_)
                 | StatementKind::StorageDead(_)
                 | StatementKind::Nop => continue,
@@ -420,6 +515,10 @@ pub fn lower<'t>(tcx: TyCtxt<'t>, b: &Body<'t>, modes: &[&PassMode]) -> Option<V
             match &a.1 {
                 Rvalue::Discriminant(p) => {
                     let source = place(&vars, *p)?;
+                    if let Some(only) = source.single {
+                        out.mov(dst, (255, source.fields.get(only)?.discriminant));
+                        continue;
+                    }
                     let tag = source.tag.as_ref()?;
                     if let Some((idx, invalid)) = source.niche {
                         let op = if idx == 0 { 14 } else { 13 };
@@ -440,7 +539,7 @@ pub fn lower<'t>(tcx: TyCtxt<'t>, b: &Body<'t>, modes: &[&PassMode]) -> Option<V
                         AggregateKind::Tuple | AggregateKind::Array(..) | AggregateKind::Adt(..)
                     ) =>
                 {
-                    let dst = if dst.tag.is_some() {
+                    let dst = if dst.is_enum() {
                         let AggregateKind::Adt(_, v, ..) = **k else {
                             return None;
                         };
@@ -496,7 +595,7 @@ pub fn lower<'t>(tcx: TyCtxt<'t>, b: &Body<'t>, modes: &[&PassMode]) -> Option<V
             }
         }
         match &bb.terminator.kind {
-            TerminatorKind::Unreachable => out.emit(22, 0, ZERO, ZERO),
+            TerminatorKind::Unreachable => out.emit(50, 0, ZERO, ZERO),
             TerminatorKind::Return => match modes[0] {
                 PassMode::Cast { .. } => out.emit(22, 0, (0, 0), ZERO),
                 PassMode::Indirect { .. } => out.emit(22, 0, (1, 0), ZERO),
