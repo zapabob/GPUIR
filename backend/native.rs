@@ -346,14 +346,22 @@ pub fn compile(
         .stdout(Stdio::piped())
         .spawn()?;
     let mut input = child.stdin.take().ok_or(Error::other("CUDA stdin"))?;
-    let extended = batch.iter().any(|(_, p)| p.len() > 5);
-    // Extended format v2 includes panic fixups after each function.
-    let header = batch.len() as u32 | if extended { 0xc000_0000 } else { 0 };
+    // V3 returns the aligned text, external function symbols and long names
+    // together, followed by function lengths and site metadata.
+    let header = batch.len() as u32 | 0xe000_0000;
     input.write_all(&header.to_le_bytes())?;
     for (_, p) in batch {
         for v in p {
             input.write_all(&v.to_le_bytes())?;
         }
+    }
+    for (name, _) in batch {
+        input.write_all(
+            &u32::try_from(name.len())
+                .map_err(|_| Error::other("symbol too long"))?
+                .to_le_bytes(),
+        )?;
+        input.write_all(name.as_bytes())?;
     }
     drop(input);
     let output = child.wait_with_output()?;
@@ -361,56 +369,81 @@ pub fn compile(
         return Err(Error::other("CUDA generation failed"));
     }
     let mut data = output.stdout.as_slice();
-    let mut text = Vec::new();
-    let mut symbols = Vec::new();
-    let mut strings = vec![0u8; 4];
+    fn word(data: &mut &[u8]) -> std::io::Result<usize> {
+        let mut bytes = [0; 4];
+        data.read_exact(&mut bytes)?;
+        Ok(u32::from_le_bytes(bytes) as usize)
+    }
+    let text_size = word(&mut data)?;
+    let names = word(&mut data)?;
+    let invalid = || Error::other("invalid CUDA object layout");
+    if text_size > 4096 * batch.len() || names > 0x400_0000 {
+        return Err(invalid());
+    }
+    let mut text = data.split_off(..text_size).ok_or_else(invalid)?.to_vec();
+    let mut symbols = data
+        .split_off(..18 * batch.len())
+        .ok_or_else(invalid)?
+        .to_vec();
+    let mut strings = data.split_off(..names + 4).ok_or_else(invalid)?.to_vec();
+    let mut string_cursor = strings.as_slice();
+    if word(&mut string_cursor)? != strings.len() {
+        return Err(invalid());
+    }
+    let mut cursor = 0usize;
     let mut frames = Vec::new();
     let mut sites = crate::panic_sites::Sites::default();
-    for (name, program) in batch {
-        let mut size = [0; 4];
-        data.read_exact(&mut size)?;
-        let len = u32::from_le_bytes(size) as usize;
-        if !(1..=4096).contains(&len) || data.get(len - 1) != Some(&0xc3) {
-            return Err(Error::other("invalid CUDA leaf"));
+    for (index, (name, program)) in batch.iter().enumerate() {
+        let len = word(&mut data)?;
+        if !(1..=4096).contains(&len) {
+            return Err(invalid());
+        }
+        let base = cursor as u32;
+        let code = text.get(cursor..cursor + len).ok_or_else(invalid)?;
+        cursor += len;
+        let end = cursor.next_multiple_of(16);
+        if code.last() != Some(&0xc3)
+            || !text
+                .get(cursor..end)
+                .ok_or_else(invalid)?
+                .iter()
+                .all(|&x| x == 0xcc)
+        {
+            return Err(invalid());
+        }
+        cursor = end;
+        let sym = &symbols[18 * index..][..18];
+        if sym[8..12] != base.to_le_bytes() || sym[12..] != [1, 0, 0x20, 0, 2, 0] {
+            return Err(invalid());
         }
         if name.len() <= 8 {
-            let mut short = [0u8; 8];
-            short[..name.len()].copy_from_slice(name.as_bytes());
-            symbols.extend(short);
+            if !sym.starts_with(name.as_bytes()) || sym[name.len()..8].iter().any(|&b| b != 0) {
+                return Err(invalid());
+            }
         } else {
-            symbols.extend([0u8; 4]);
-            symbols.extend((strings.len() as u32).to_le_bytes());
-            strings.extend(name.bytes());
-            strings.push(0);
+            if sym[..4] != [0; 4] || word(&mut &sym[4..])? != strings.len() - string_cursor.len() {
+                return Err(invalid());
+            }
+            string_cursor = string_cursor
+                .strip_prefix(name.as_bytes())
+                .and_then(|s| s.strip_prefix(&[0]))
+                .ok_or_else(invalid)?;
         }
-        symbols.extend((text.len() as u32).to_le_bytes());
-        symbols.extend([1, 0, 0x20, 0, 2, 0]);
-        let base = text.len() as u32;
         let calls = program[0] == 6
             && program[5..]
                 .as_chunks::<8>()
                 .0
                 .iter()
                 .any(|op| matches!(op[0], 38 | 40..=45));
-        if calls && !data[..len].starts_with(&[0x48, 0x83, 0xec, 120]) {
+        if calls && !code.starts_with(&[0x48, 0x83, 0xec, 120]) {
             return Err(Error::other("missing Win64 prologue"));
         }
-        text.extend_from_slice(&data[..len]);
-        text.resize(text.len().next_multiple_of(16), 0xcc);
-        data = &data[len..];
-        if extended {
-            let scope = sites.read(
-                &mut data,
-                program,
-                base,
-                &text[base as usize..base as usize + len],
-            )?;
-            if calls {
-                frames.push(((symbols.len() / 18 - 1) as u32, len as u32, scope));
-            }
+        let scope = sites.read(&mut data, program, base, code)?;
+        if calls {
+            frames.push((index as u32, len as u32, scope));
         }
     }
-    if !data.is_empty() {
+    if cursor != text.len() || !string_cursor.is_empty() || !data.is_empty() {
         return Err(Error::other("extra CUDA data"));
     }
     sites.finish(tcx, &mut text, &mut strings, batch.len() as u32)?;

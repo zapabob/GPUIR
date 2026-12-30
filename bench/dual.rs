@@ -1,4 +1,5 @@
 //! Require both target architectures and check the device selected by CUDA itself.
+mod layout;
 use std::{env, fs, path::Path, process::Command};
 type Result<T> = std::result::Result<T, Box<dyn std::error::Error>>;
 fn compiler() -> Result<Command> {
@@ -15,6 +16,7 @@ fn compiler() -> Result<Command> {
 fn check(dir: &Path, uuid: &str, name: &str, arch: &str) -> Result<()> {
     let plugin = fs::canonicalize("target/rustc_codegen_gpuir.dll")?;
     fs::create_dir_all(dir)?;
+    layout::check(uuid, name, arch)?;
     for (case, test, count) in [
         ("kernels", "backend", 5),
         ("recurrences", "recurrences", 5),
@@ -109,6 +111,9 @@ fn check(dir: &Path, uuid: &str, name: &str, arch: &str) -> Result<()> {
                 && !log
                     .lines()
                     .any(|s| s == format!("GPUIR CUDA frames={frames}")))
+            || !log
+                .lines()
+                .any(|s| s == format!("GPUIR CUDA layout={count}"))
             || log.contains("LLVM")
             || log.contains("gpucc")
         {

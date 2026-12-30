@@ -121,6 +121,7 @@ static bool ok(cudaError_t status) {
     fprintf(stderr,"GPUIR CUDA: %s\n",cudaGetErrorString(status));
     return false;
 }
+#include "layout.cuh"
 static bool valid_slot(unsigned s,unsigned argc) {
     if (s<64) return true;
     unsigned width=s&0x70, arg=s&15;
@@ -134,6 +135,8 @@ int main() {
     _setmode(_fileno(stdout),_O_BINARY);
     unsigned n=0;
     if (fread(&n,sizeof(n),1,stdin)!=1) return 1;
+    const bool packed=(n&0xe0000000u)==0xe0000000u;
+    if (packed) n&=~0x20000000u;
     bool extended=(n&0xc0000000u)==0xc0000000u;
     if (!extended && (n&0xc0000000u)) return 1;
     n&=0x3fffffffu;
@@ -180,6 +183,20 @@ int main() {
         if (labels!=(0xffffffffu>>(32-p.c))) return 1;
     }
     unsigned* stream=nullptr;
+    std::vector<unsigned> offsets{0};
+    std::vector<uint8_t> names, image;
+    Prefix total=0;
+    if (packed) {
+        for (unsigned i=0;i<n;i++) {
+            unsigned len=0;
+            if (fread(&len,4,1,stdin)!=1 || !len || len>0x4000000-names.size()) return 1;
+            const auto start=names.size();
+            names.resize(start+len+1);
+            if (fread(names.data()+start,1,len,stdin)!=len) return 1;
+            offsets.push_back(unsigned(names.size()));
+            if (names.size()>0x4000000) return 1;
+        }
+    }
     cudaDeviceProp device{};
     if (!ok(cudaGetDeviceProperties(&device,0))) return 2;
     fprintf(stderr,"GPUIR CUDA device=%s sm_%d%d\n",device.name,device.major,device.minor);
@@ -195,17 +212,29 @@ int main() {
     }
     if (good) {
         generate<<<(n+63)/64,64>>>(plans,results,n,stream);
-        good=ok(cudaGetLastError()) &&
-            ok(cudaMemcpy(output.data(),results,n*sizeof(Code),cudaMemcpyDeviceToHost));
+        good=ok(cudaGetLastError());
+        if (good && packed) {
+            good=layout(results,offsets,names,image,total) &&
+                ok(cudaMemcpy2D(output.data(),sizeof(Code),results,sizeof(Code),4,n,cudaMemcpyDeviceToHost)) &&
+                ok(cudaMemcpy2D(&output[0].site_count,sizeof(Code),&results[0].site_count,sizeof(Code),
+                                49*sizeof(unsigned),n,cudaMemcpyDeviceToHost));
+        } else if (good) {
+            good=ok(cudaMemcpy(output.data(),results,n*sizeof(Code),cudaMemcpyDeviceToHost));
+        }
     }
     if (stream) cudaFree(stream);
     if (results) cudaFree(results);
     cudaFree(plans);
     if (!good) return 2;
+    if (packed) {
+        if (fwrite(&total,sizeof(total),1,stdout)!=1 ||
+            fwrite(image.data(),1,image.size(),stdout)!=image.size()) return 4;
+        fprintf(stderr,"GPUIR CUDA layout=%u\n",n);
+    }
     for (const auto& c:output) {
-        if (!c.size || c.size>sizeof(c.data)) return 3;
+        if (c.site_count>48 || !c.size || c.size>sizeof(c.data)) return 3;
         if (fwrite(&c.size,sizeof(c.size),1,stdout)!=1 ||
-            fwrite(c.data,1,c.size,stdout)!=c.size) return 4;
+            (!packed && fwrite(c.data,1,c.size,stdout)!=c.size)) return 4;
         if (extended && (fwrite(&c.site_count,sizeof(unsigned),1,stdout)!=1 ||
             fwrite(c.sites,sizeof(unsigned),c.site_count,stdout)!=c.site_count)) return 4;
     }

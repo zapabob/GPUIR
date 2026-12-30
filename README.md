@@ -8,6 +8,10 @@ The repository also includes a standalone command-line tool for exploring a smal
 
 Run `dual-test.cmd` after installing the pinned toolchain described below. It requires both an RTX 3080 and an RTX 5060 Ti. The runner selects each card by UUID, checks the model and compute capability reported by the CUDA generator, and compares the resulting CPU code with Rust reference implementations. It compares the complete generated COFF objects byte for byte, including relocations and unwind records. It fails if either device is missing or if the objects differ. Each run writes its own logs under `target\dual`.
 
+CUDA now lays out the functions in the text section. A parallel prefix sum computes the 16-byte aligned code offsets and the offsets of long symbol names. The GPU writes the function bodies, padding, function symbols and long names. The [layout test](bench/layout.rs) compares all these bytes with an independent serial implementation for 8,193 functions on each card. It includes names of eight and nine bytes, either side of the COFF inline name limit.
+
+The host still runs the Rust front end, lowers MIR, checks the returned layout, adds panic and unwind data, and writes the object file. Rebuild both the generator and the back end together. The new back end requires version 3 of the generator protocol.
+
 To test another library, build the DLL and CUDA generator, then run these commands in Command Prompt.
 
 ```bat
