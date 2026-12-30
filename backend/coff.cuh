@@ -105,7 +105,8 @@ static bool finish_coff(unsigned n) {
     unsigned spills=0;
     unsigned handlers=0,ranges=0;
     for (unsigned i=0;i<t.calls;i++)
-        if (req[2*i]>=t.text || req[2*i+1]>=n) return false;
+        // A call can also reference a Rust runtime symbol after the definitions.
+        if (req[2*i]>=t.text || req[2*i+1]>=t.info) return false;
     for (unsigned i=0;i<t.panics;i++) {
         auto p=req.data()+2*t.calls+4*i;
         if (p[0]<5 || p[0]>=t.text || p[1]>=t.info || p[2]>=t.info || p[3]>=t.text) return false;

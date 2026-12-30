@@ -725,7 +725,163 @@ impl Stream {
         self.emit(if d.width == 32 { 257 } else { 1 }, d.slot, v, ZERO);
     }
 }
+// Fuse the exact two-block Global allocation and Vec construction. Only
+// discard storage markers; any other observable work requires normal lowering.
+fn capacity<'t>(tcx: TyCtxt<'t>, b: &Body<'t>, modes: &[&PassMode]) -> Option<Vec<u32>> {
+    if !matches!(
+        modes,
+        [PassMode::Indirect { .. }] | [PassMode::Indirect { .. }, PassMode::Direct(_)]
+    ) || b.basic_blocks.len() != 2
+    {
+        return None;
+    }
+    let ty::Adt(def, args) = b.return_ty().kind() else {
+        return None;
+    };
+    if !tcx.is_diagnostic_item(rustc_span::sym::Vec, def.did()) {
+        return None;
+    }
+    let env = ty::TypingEnv::fully_monomorphized();
+    let cx = LayoutCx::new(tcx, env);
+    let layout = tcx.layout_of(env.as_query_input(b.return_ty())).ok()?;
+    let elem = tcx.layout_of(env.as_query_input(args.type_at(0))).ok()?;
+    // A zero-sized custom allocator can still have different semantics.
+    let ty::Adt(allocator, _) = args.type_at(1).kind() else {
+        return None;
+    };
+    if allocator.did().krate != def.did().krate
+        || ty::print::with_no_trimmed_paths!(tcx.def_path_str(allocator.did()))
+            != "alloc::alloc::Global"
+    {
+        return None;
+    }
+    let size = elem.size.bytes();
+    let align = elem.align.bytes();
+    if size == 0
+        || layout.size.bytes() != 24
+        || layout.fields.offset(0).bytes() != 0
+        || layout.fields.offset(1).bytes() != 16
+    {
+        return None;
+    }
+    let first = &b.basic_blocks[START_BLOCK];
+    let TerminatorKind::Call {
+        func,
+        args: inputs,
+        destination,
+        target: Some(target),
+        unwind: UnwindAction::Continue,
+        ..
+    } = &first.terminator.kind
+    else {
+        return None;
+    };
+    let ty::FnDef(did, _) = func.ty(&b.local_decls, tcx).kind() else {
+        return None;
+    };
+    if did.is_local()
+        || did.krate != def.did().krate
+        || ty::print::with_no_trimmed_paths!(tcx.def_path_str(did))
+            != "alloc::raw_vec::RawVecInner::<A>::with_capacity_in"
+        || target.index() != 1
+        || inputs.len() != 3
+        || !matches!(inputs[1].node, Operand::Constant(_))
+        || !matches!(inputs[2].node, Operand::Constant(_))
+    {
+        return None;
+    }
+    let inner = tcx
+        .layout_of(env.as_query_input(destination.ty(&b.local_decls, tcx).ty))
+        .ok()?;
+    if inner.size.bytes() != 16
+        || inner.fields.count() != 3
+        || inner.field(&cx, 2).size.bytes() != 0
+        || inner.fields.offset(0).bytes() != 8
+        || inner.fields.offset(1).bytes() != 0
+    {
+        return None;
+    }
+    let capacity = match &inputs[0].node {
+        Operand::Copy(p) | Operand::Move(p)
+            if b.arg_count == 1
+                && p.as_local()?.index() == 1
+                && b.local_decls[p.local].ty == tcx.types.usize =>
+        {
+            (2, 0)
+        }
+        Operand::Constant(_) if b.arg_count == 0 => value(&[], &inputs[0].node)?,
+        _ => return None,
+    };
+    let second = &b.basic_blocks[*target];
+    if !matches!(second.terminator.kind, TerminatorKind::Return) {
+        return None;
+    }
+    let mut assignments = Vec::new();
+    for (i, bb) in [first, second].iter().enumerate() {
+        for s in &bb.statements {
+            match &s.kind {
+                StatementKind::StorageLive(_) | StatementKind::StorageDead(_) => (),
+                StatementKind::Assign(a) if i == 1 => assignments.push(&**a),
+                _ => return None,
+            }
+        }
+    }
+    let [(raw, Rvalue::Aggregate(_, a)), (ret, Rvalue::Aggregate(_, v))] = assignments.as_slice()
+    else {
+        return None;
+    };
+    if ret.as_local() != Some(RETURN_PLACE)
+        || raw.as_local().is_none()
+        || destination.as_local().is_none()
+        || a.len() != 2
+        || v.len() != 2
+        || a.raw[0].place()? != *destination
+        || v.raw[0].place()? != *raw
+        || value(&[], &v.raw[1])? != ZERO
+    {
+        return None;
+    }
+    // Win64 indirect result in slot 1. Keep the byte count live across the allocator call.
+    let imm = |x| (255, x);
+    let mut out = Stream(vec![6, 0, 1 + b.arg_count as u32, 4, 0]);
+    out.emit(0, 0, ZERO, ZERO);
+    out.emit(257, 5, capacity, ZERO);
+    out.emit(257, 6, imm(align), ZERO);
+    // The zero-capacity branch keeps the aligned dangling address. Check
+    // isize::MAX before multiplying, even for non-power-of-two sizes.
+    out.emit(277, 3, (5, 0), ZERO);
+    out.emit(273, 7, (5, 0), imm(i64::MAX as u64 / size));
+    out.emit(277, 1, (7, 0), ZERO);
+    // TryReserveErrorKind encodes capacity overflow with zero alignment.
+    out.emit(39, 0, ZERO, ZERO);
+    out.emit(39, 0, ZERO, imm(1));
+    out.emit(52, 0, ZERO, imm((2 << 32) | 2));
+    out.emit(0, 1, ZERO, ZERO);
+    out.emit(260, 8, (5, 0), imm(size));
+    // The no-alloc shim must precede __rust_alloc(size, align).
+    out.emit(52, 0, ZERO, ZERO);
+    out.emit(39, 0, (8, 0), ZERO);
+    out.emit(39, 0, imm(align), imm(1));
+    out.emit(52, 6, ZERO, imm((1 << 32) | 2));
+    out.emit(277, 2, (6, 0), ZERO);
+    out.emit(20, 3, ZERO, ZERO);
+    out.emit(0, 2, ZERO, ZERO);
+    // A null return carries the requested layout into handle_error.
+    out.emit(39, 0, imm(align), ZERO);
+    out.emit(39, 0, (8, 0), imm(1));
+    out.emit(52, 0, ZERO, imm((2 << 32) | 2));
+    out.emit(0, 3, ZERO, ZERO);
+    for (offset, src) in [(0, (5, 0)), (8, (6, 0)), (16, ZERO)] {
+        out.emit(257, 0x80000021 | (offset << 8), src, ZERO);
+    }
+    out.emit(22, 0, (1, 0), ZERO);
+    out.0[1] = ((out.0.len() - 5) / 8) as u32;
+    Some(out.0)
+}
 pub fn lower<'t>(tcx: TyCtxt<'t>, b: &Body<'t>, modes: &[&PassMode]) -> Option<Vec<u32>> {
+    if let Some(plan) = capacity(tcx, b, modes) {
+        return Some(plan);
+    }
     if modes.len() != b.arg_count + 1
         || b.basic_blocks.len() > MAX_LABELS
         || b.local_decls.len() > 64

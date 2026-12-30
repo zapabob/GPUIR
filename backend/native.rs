@@ -456,7 +456,7 @@ pub fn compile(
                     .as_chunks::<8>()
                     .0
                     .iter()
-                    .any(|op| matches!(op[0], 38 | 40..=45));
+                    .any(|op| matches!(op[0], 38 | 40..=45 | 52));
         let spill_flag = match program[0] {
             6 if code.starts_with(&SPILL_PROLOGUE) => 1u32 << 31,
             8 if code.starts_with(&WIDE_PROLOGUE) => 1u32 << 30,

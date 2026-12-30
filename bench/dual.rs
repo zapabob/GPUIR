@@ -34,6 +34,7 @@ fn check(dir: &Path, uuid: &str, name: &str, arch: &str) -> Result<()> {
         ("wide_flow", "wide_flow", 2),
         ("literals", "literals", 15),
         ("owned", "owned", 24),
+        ("capacity", "capacity", 5),
         ("unsupported_owned", "", 0),
         ("callbacks", "callbacks", 7),
         ("guards", "guards", 6),
@@ -120,6 +121,7 @@ fn check(dir: &Path, uuid: &str, name: &str, arch: &str) -> Result<()> {
         }
         let frames = match case {
             "guards" | "guards_abort" => 4,
+            "capacity" => 5,
             "callbacks" => count,
             "futures" => 5,
             "features" | "features_abort" => 3,
@@ -205,6 +207,7 @@ fn check(dir: &Path, uuid: &str, name: &str, arch: &str) -> Result<()> {
             "faults"=>"65536 compound error cases passed",
             "literals"=>"65537 static string and optional tuple cases passed",
             "owned"=>"65536 owned buffer transfers and caller drops passed",
+            "capacity"=>"65536 capacity cases, global allocator and four overflow panics passed",
             "wide_flow"=>"65536 wide switch and loop cases passed",
             "spills"=>"65536 spill cases and four unwinds passed",
             "arms"=>"65536 enum moves and 41-way matches passed",

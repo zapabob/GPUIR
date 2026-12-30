@@ -18,6 +18,7 @@ pub struct Sites {
     pub panics: Vec<[u32; 4]>,
     pub symbols: Vec<u8>,
     targets: BTreeMap<String, u32>,
+    runtime: Vec<(u32, u32)>,
     pub locations: Vec<(u32, u32, u32)>,
 }
 
@@ -28,6 +29,19 @@ fn read_word(data: &mut &[u8]) -> io::Result<u32> {
 }
 
 impl Sites {
+    fn external(&mut self, name: String, first: u32, strings: &mut Vec<u8>) -> u32 {
+        if let Some(&index) = self.targets.get(&name) {
+            return index;
+        }
+        let target = first + (self.symbols.len() / 18) as u32;
+        self.symbols.extend([0u8; 4]);
+        self.symbols.extend((strings.len() as u32).to_le_bytes());
+        strings.extend(name.bytes());
+        strings.push(0);
+        self.symbols.extend([0, 0, 0, 0, 0, 0, 0x20, 0, 2, 0]);
+        self.targets.insert(name, target);
+        target
+    }
     pub fn read(
         &mut self,
         data: &mut &[u8],
@@ -100,7 +114,7 @@ impl Sites {
                 }
                 continue;
             }
-            if matches!(op, 40 | 42 | 43 | 48) {
+            if matches!(op, 40 | 42 | 43 | 48 | 52) {
                 let off = read_word(data)? as usize;
                 let opcode = if op == 43 || op == 48 { 0xe9 } else { 0xe8 };
                 if op == 48 {
@@ -130,7 +144,11 @@ impl Sites {
                 {
                     return Err(Error::other("invalid direct call"));
                 }
-                self.calls.push([base + off as u32, pair[1][7]]);
+                if op == 52 {
+                    self.runtime.push((base + off as u32, pair[1][7]));
+                } else {
+                    self.calls.push([base + off as u32, pair[1][7]]);
+                }
                 count -= 1;
                 continue;
             }
@@ -176,6 +194,41 @@ impl Sites {
         strings: &mut Vec<u8>,
         first: u32,
     ) -> io::Result<()> {
+        for (offset, kind) in std::mem::take(&mut self.runtime) {
+            let name = match kind {
+                0 | 1 => rustc_symbol_mangling::mangle_internal_symbol(
+                    tcx,
+                    if kind == 0 {
+                        "__rust_no_alloc_shim_is_unstable_v2"
+                    } else {
+                        "__rust_alloc"
+                    },
+                )
+                .to_string(),
+                2 => {
+                    let mut did = tcx
+                        .crates(())
+                        .iter()
+                        .find(|&&c| tcx.crate_name(c).as_str() == "alloc")
+                        .ok_or(Error::other("missing alloc crate"))?
+                        .as_def_id();
+                    for part in ["raw_vec", "handle_error"] {
+                        did = tcx
+                            .module_children(did)
+                            .iter()
+                            .find(|c| c.ident.name.as_str() == part)
+                            .and_then(|c| c.res.opt_def_id())
+                            .ok_or(Error::other("missing allocation error handler"))?;
+                    }
+                    tcx.symbol_name(ty::Instance::mono(tcx, did))
+                        .name
+                        .to_string()
+                }
+                _ => return Err(Error::other("invalid runtime symbol")),
+            };
+            let target = self.external(name, first, strings);
+            self.calls.push([offset, target]);
+        }
         if self.locations.len() * 3 + self.calls.len() >= u16::MAX as usize {
             return Err(Error::other("COFF relocation limit"));
         }
@@ -203,17 +256,7 @@ impl Sites {
                 .symbol_name(ty::Instance::mono(tcx, did))
                 .name
                 .to_string();
-            let mut target = first + (self.symbols.len() / 18) as u32;
-            if let Some(index) = self.targets.get(&name) {
-                target = *index;
-            } else {
-                self.symbols.extend([0u8; 4]);
-                self.symbols.extend((strings.len() as u32).to_le_bytes());
-                strings.extend(name.bytes());
-                strings.push(0);
-                self.symbols.extend([0, 0, 0, 0, 0, 0, 0x20, 0, 2, 0]);
-                self.targets.insert(name, target);
-            }
+            let target = self.external(name, first, strings);
             let loc = tcx
                 .sess
                 .source_map()

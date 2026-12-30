@@ -84,6 +84,7 @@ pub fn unit(tcx: TyCtxt<'_>) -> Result<crate::bridge::Unit, String> {
     let mut graphs = Vec::new();
     let mut names = std::collections::BTreeSet::new();
     let mut called = std::collections::BTreeSet::new();
+    let mut allocation_helpers = Vec::new();
     for cgu in tcx.collect_and_partition_mono_items(()).codegen_units {
         for (item, data) in cgu.items() {
             if split && !crate::split::selected(tcx, *item, &requested) {
@@ -148,6 +149,28 @@ pub fn unit(tcx: TyCtxt<'_>) -> Result<crate::bridge::Unit, String> {
                 })
             {
                 continue;
+            }
+            if strict
+                && !did.is_local()
+                && matches!(data.linkage, rustc_attr_ir::Linkage::Internal)
+                && matches!(tcx.crate_name(did.krate).as_str(), "alloc" | "core")
+            {
+                let path = ty::print::with_no_trimmed_paths!(tcx.def_path_str(did));
+                if matches!(
+                    path.as_str(),
+                    "alloc::raw_vec::RawVecInner::<A>::with_capacity_in"
+                        | "alloc::raw_vec::RawVecInner::<A>::try_allocate_in"
+                        | "alloc::alloc::Global::alloc_impl_runtime"
+                        | "<alloc::alloc::Global as core::alloc::Allocator>::allocate"
+                        | "<alloc::alloc::Global as core::alloc::Allocator>::allocate_zeroed"
+                        | "core::alloc::Layout::repeat_packed"
+                        | "core::intrinsics::cold_path"
+                        | "core::intrinsics::is_val_statically_known"
+                ) {
+                    allocation_helpers.push(path);
+                    continue;
+                }
+                return Err(format!("unsupported internal helper {path}"));
             }
             if !did.is_local()
                 || !matches!(instance.def, ty::InstanceKind::Item(_))
@@ -319,6 +342,15 @@ pub fn unit(tcx: TyCtxt<'_>) -> Result<crate::bridge::Unit, String> {
     }
     if graphs.is_empty() && programs.is_empty() {
         return Err("no eligible functions".into());
+    }
+    if !allocation_helpers.is_empty()
+        && !programs
+            .iter()
+            .any(|(_, p)| p[0] == 6 && p[5..].as_chunks::<8>().0.iter().any(|op| op[0] == 52))
+    {
+        return Err(format!(
+            "unconsumed allocation helpers {allocation_helpers:?}"
+        ));
     }
     if !called.is_subset(&names) {
         return Err("callee missing from compilation unit".into());

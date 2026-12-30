@@ -266,7 +266,9 @@ int main() {
         for (unsigned i=0;i<p.a;i++) {
             const unsigned* s=words.data()+p.op+i*8;
             unsigned op=s[0]&255;
-            if ((s[0]&0xffff)>0x10ff || op>51 || (op==29 && s[6]>8)) return 1;
+            if ((s[0]&0xffff)>0x10ff || op>52 || (op==29 && s[6]>8)) return 1;
+            // Only the pinned Rust allocation runtime may be called here.
+            if (op==52 && (!i || s[7]>2 || s[6]!=(s[7]?2u:0u))) return 1;
             if (op==51) {
                 // A literal owns exactly its following data records. Reject
                 // malformed lengths before the GPU skips over those records.
@@ -283,7 +285,7 @@ int main() {
             if ((op==40 || op==42 || op==43 || op==48) && (s[6]>4 || s[7]>=n)) return 1;
             if (op>=41 && op<=44 && s[6]>=3) return 1;
             if ((op==38 || op>=40) && s[0]!=op) return 1;
-            if (((op>=25 && op<=28) || op==40 || op==48 || (op>=42 && op<=45)) && ++sites>site_limit) return 1;
+            if (((op>=25 && op<=28) || op==40 || op==52 || op==48 || (op>=42 && op<=45)) && ++sites>site_limit) return 1;
             if ((op==47 && s[6]>0x7fffff) || (op==48 && (s[4]>0x7fffff || s[5]>0x7fffff))) return 1;
             if (op==37 && (s[4]<5 || s[4]>8)) return 1;
             if (op>=25 && op<=28 && (!i || s[-8]!=31)) return 1;

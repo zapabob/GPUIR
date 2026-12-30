@@ -77,7 +77,7 @@ __device__ void floating(unsigned op,bool wide) {
 }
 __device__ void scalar(Plan p,const unsigned* stream,unsigned* offsets,bool spilled) {
     frame=0;
-    for(unsigned i=0;i<p.a;i++) if (stream[i*8]==38 || (stream[i*8]>=40 && stream[i*8]<=45)) frame=120;
+    for(unsigned i=0;i<p.a;i++) if (stream[i*8]==38 || stream[i*8]==52 || (stream[i*8]>=40 && stream[i*8]<=45)) frame=120;
     if (spilled) frame=spill_frame;
     // Near branches have a fixed width. The first pass determines every target.
     for (unsigned pass=0;pass<2;pass++) {
@@ -154,12 +154,12 @@ __device__ void scalar(Plan p,const unsigned* stream,unsigned* offsets,bool spil
             if (op==39) {
                 emit(0x48,0x89,0x44,0x24,8*s[6]);continue;
             }
-            if (op==38 || op==40) {
+            if (op==38 || op==40 || op==52) {
                 preserve(false);
                 for (unsigned j=0;j<s[6];j++)
                     emit(j<2?0x48:0x4c,0x8b,0x44+8*(j<2?j+1:j-2),0x24,8*j);
                 // A virtual call uses rustc's resolved method index in the vtable.
-                if(op==40) {byte(0xe8);sites[site_count++]=size;imm(0);}
+                if(op==40 || op==52) {byte(0xe8);sites[site_count++]=size;imm(0);}
                 else if(s[7]) { emit(0xff,0x90);imm(8*s[7]); }
                 else emit(0xff,0xd0);
                 preserve(true);
