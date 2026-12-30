@@ -20,6 +20,7 @@ use rustc_session::config::{OutputFilenames, PrintRequest};
 use rustc_session::output::OutputType;
 use rustc_session::{CodegenBackendInit, EarlySession, Session};
 use std::{any::Any, fs, path::PathBuf, process::Command, sync::Arc};
+mod aggregate;
 mod bridge;
 mod cleanup;
 mod future;

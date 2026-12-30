@@ -8,7 +8,7 @@ pub fn required() -> bool {
     std::env::var("GPUIR_GPU_ONLY").as_deref() == Ok("1")
 }
 
-fn flags(t: ty::Ty<'_>) -> Option<u32> {
+pub(crate) fn flags(t: ty::Ty<'_>) -> Option<u32> {
     Some(match t.kind() {
         ty::Bool | ty::Uint(ty::UintTy::U32) => 0,
         ty::Uint(ty::UintTy::U8) => 0x800,
@@ -22,7 +22,7 @@ fn flags(t: ty::Ty<'_>) -> Option<u32> {
     })
 }
 
-fn memory_width(t: ty::Ty<'_>) -> Option<u32> {
+pub(crate) fn memory_width(t: ty::Ty<'_>) -> Option<u32> {
     Some(match flags(t)? {
         0x800 => 48,
         0x1000 => 64,
@@ -537,26 +537,7 @@ fn translate<'tcx>(
                         emit(operation | m, d, a, b);
                         continue;
                     }
-                    let code = match op {
-                        BinOp::Add | BinOp::AddUnchecked => 2,
-                        BinOp::Sub | BinOp::SubUnchecked => 3,
-                        BinOp::Mul | BinOp::MulUnchecked => 4,
-                        BinOp::Div if mode(&args.0)? & 0x400 != 0 => 19,
-                        BinOp::Div if mode(&args.0)? & 0x400 == 0 => 32,
-                        BinOp::Rem if mode(&args.0)? & 0x400 == 0 => 33,
-                        BinOp::BitAnd => 5,
-                        BinOp::BitOr => 6,
-                        BinOp::BitXor => 7,
-                        BinOp::Shl | BinOp::ShlUnchecked => 8,
-                        BinOp::Shr | BinOp::ShrUnchecked => 9,
-                        BinOp::Eq => 13,
-                        BinOp::Ne => 14,
-                        BinOp::Lt => 15,
-                        BinOp::Le => 16,
-                        BinOp::Gt => 17,
-                        BinOp::Ge => 18,
-                        _ => return None,
-                    };
+                    let code = binary(*op, mode(&args.0)?)?;
                     emit(code | mode(&args.0)?, d, value(&args.0)?, value(&args.1)?);
                 }
                 _ => return None,
@@ -923,4 +904,27 @@ fn translate<'tcx>(
     words[3] = next_label;
     words[1] = ((words.len() - 5) / 8) as u32;
     (words[1] <= 96).then_some(words)
+}
+
+pub(crate) fn binary(op: BinOp, m: u32) -> Option<u32> {
+    Some(match op {
+        BinOp::Add | BinOp::AddUnchecked => 2,
+        BinOp::Sub | BinOp::SubUnchecked => 3,
+        BinOp::Mul | BinOp::MulUnchecked => 4,
+        BinOp::Div if m & 0x400 != 0 => 19,
+        BinOp::Div if m & 0x400 == 0 => 32,
+        BinOp::Rem if m & 0x400 == 0 => 33,
+        BinOp::BitAnd => 5,
+        BinOp::BitOr => 6,
+        BinOp::BitXor => 7,
+        BinOp::Shl | BinOp::ShlUnchecked => 8,
+        BinOp::Shr | BinOp::ShrUnchecked => 9,
+        BinOp::Eq => 13,
+        BinOp::Ne => 14,
+        BinOp::Lt => 15,
+        BinOp::Le => 16,
+        BinOp::Gt => 17,
+        BinOp::Ge => 18,
+        _ => return None,
+    })
 }

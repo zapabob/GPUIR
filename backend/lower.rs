@@ -134,14 +134,24 @@ pub fn unit(tcx: TyCtxt<'_>) -> Result<crate::bridge::Unit, String> {
             let abi = tcx
                 .fn_abi_of_instance(env.as_query_input((*instance, ty::List::empty())))
                 .map_err(|_| "ABI lookup failed")?;
+            let indirect_or_cast = matches!(
+                abi.ret.mode,
+                PassMode::Indirect { .. } | PassMode::Cast { .. }
+            ) || abi
+                .args
+                .iter()
+                .any(|a| matches!(a.mode, PassMode::Indirect { .. } | PassMode::Cast { .. }));
+            let aggregate = strict && sig.abi() == ExternAbi::Rust && indirect_or_cast;
             if !matches!(sig.abi(), ExternAbi::C { unwind: false } | ExternAbi::Rust)
                 || sig.c_variadic()
                 || !(matches!(abi.ret.mode, PassMode::Direct(_) | PassMode::Pair(..))
-                    || destructor && matches!(abi.ret.mode, PassMode::Ignore))
-                || abi
-                    .args
-                    .iter()
-                    .any(|a| !matches!(a.mode, PassMode::Direct(_) | PassMode::Pair(..)))
+                    || destructor && matches!(abi.ret.mode, PassMode::Ignore)
+                    || aggregate)
+                || (!aggregate
+                    && abi
+                        .args
+                        .iter()
+                        .any(|a| !matches!(a.mode, PassMode::Direct(_) | PassMode::Pair(..))))
                 || !name.starts_with(|c: char| c.is_ascii_alphabetic() || c == '_')
                 || !name.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'_')
             {
@@ -163,6 +173,15 @@ pub fn unit(tcx: TyCtxt<'_>) -> Result<crate::bridge::Unit, String> {
             };
             if !names.insert(name.clone()) {
                 return Err("repeated codegen symbol".into());
+            }
+            if aggregate {
+                let modes = std::iter::once(&abi.ret.mode)
+                    .chain(abi.args.iter().map(|a| &a.mode))
+                    .collect::<Vec<_>>();
+                let plan = crate::aggregate::lower(tcx, body, &modes)
+                    .ok_or_else(|| format!("{name}: unsupported aggregate ABI or MIR"))?;
+                programs.push((name, plan));
+                continue;
             }
             if destructor {
                 let plan = crate::scalar::destructor(tcx, body, &targets)

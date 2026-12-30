@@ -1,0 +1,534 @@
+//! Scalarise aggregate MIR using rustc's physical field offsets. Source order
+//! selects the field, whereas the ABI chooses its home in memory or registers.
+use crate::scalar::{flags, memory_width};
+use rustc_middle::{
+    mir::*,
+    ty::{
+        self,
+        layout::{LayoutCx, TyAndLayout},
+        TyCtxt,
+    },
+};
+use rustc_target::callconv::PassMode;
+
+type Value = (u32, u64);
+const ZERO: Value = (255, 0);
+#[derive(Default)]
+struct Node {
+    tag: Option<Box<Node>>,
+    // A single invalid scalar value encodes the otherwise empty variant.
+    niche: Option<(usize, u64)>,
+    discriminant: u64,
+    offset: u32,
+    width: u32,
+    mode: u32,
+    slot: u32,
+    fields: Vec<Node>,
+}
+impl Node {
+    fn layout<'t>(
+        cx: &LayoutCx<'t>,
+        l: TyAndLayout<'t>,
+        offset: u64,
+        budget: &mut usize,
+    ) -> Option<Self> {
+        *budget = budget.checked_sub(1)?;
+        if offset > 0x7fffff || l.size.bytes() == 0 {
+            return None;
+        }
+        let mut n = Self {
+            offset: offset as u32,
+            width: 0,
+            mode: 0,
+            slot: 0,
+            ..Self::default()
+        };
+        if let Some(m) = flags(l.ty) {
+            n.width = if l.ty.is_bool() {
+                48
+            } else {
+                memory_width(l.ty)?
+            };
+            n.mode = m;
+            return Some(n);
+        }
+        match l.ty.kind() {
+            ty::Adt(def, _) if def.is_enum() && def.destructor(cx.calc.cx).is_none() => {
+                use rustc_abi::{Primitive, TagEncoding, Variants};
+                let Variants::Multiple {
+                    tag,
+                    tag_field,
+                    tag_encoding,
+                    variants,
+                } = &l.variants
+                else {
+                    return None;
+                };
+                if !matches!(
+                    tag.primitive(),
+                    Primitive::Int(_, rustc_abi::Signedness::Unsigned)
+                ) || variants.len() > *budget
+                {
+                    return None;
+                }
+                if let TagEncoding::Niche {
+                    untagged_variant,
+                    niche_variants,
+                    niche_start,
+                } = tag_encoding
+                {
+                    if variants.len() != 2
+                        || niche_variants.start != niche_variants.last
+                        || niche_variants.start == *untagged_variant
+                    {
+                        return None;
+                    }
+                    n.niche = Some((
+                        niche_variants.start.index(),
+                        (*niche_start).try_into().ok()?,
+                    ));
+                }
+                let width = match tag.size(&cx.calc.cx).bytes() {
+                    1 => 48,
+                    2 => 64,
+                    4 => 16,
+                    8 => 32,
+                    _ => return None,
+                };
+                let pos = offset + l.fields.offset(tag_field.index()).bytes();
+                if pos > 0x7fffff {
+                    return None;
+                }
+                n.tag = Some(Box::new(Self {
+                    width,
+                    offset: pos as u32,
+                    ..Self::default()
+                }));
+                for (v, _) in variants.iter_enumerated() {
+                    *budget = budget.checked_sub(1)?;
+                    let variant = l.for_variant(cx, v);
+                    let mut payload = Self {
+                        discriminant: def
+                            .discriminant_for_variant(cx.calc.cx, v)
+                            .val
+                            .try_into()
+                            .ok()?,
+                        ..Self::default()
+                    };
+                    if n.niche.is_some() && payload.discriminant != v.index() as u64 {
+                        return None;
+                    }
+                    for i in 0..variant.fields.count() {
+                        let off = variant.fields.offset(i).bytes();
+                        let field = variant.field(cx, i);
+                        if off.checked_add(field.size.bytes())? > l.size.bytes() {
+                            return None;
+                        }
+                        payload
+                            .fields
+                            .push(Self::layout(cx, field, offset + off, budget)?);
+                    }
+                    n.fields.push(payload);
+                }
+                return Some(n);
+            }
+            ty::Adt(d, _)
+                if d.is_struct() && d.destructor(cx.calc.cx).is_none() && !d.repr().packed() => {}
+            ty::Tuple(..) | ty::Array(..) => {}
+            _ => return None,
+        }
+        if l.fields.count() > *budget {
+            return None;
+        }
+        for i in 0..l.fields.count() {
+            let child = l.field(cx, i);
+            let off = l.fields.offset(i).bytes();
+            if off.checked_add(child.size.bytes())? > l.size.bytes() {
+                return None;
+            }
+            n.fields
+                .push(Self::layout(cx, child, offset + off, budget)?);
+        }
+        (!n.fields.is_empty()).then_some(n)
+    }
+    fn leaves(&mut self, f: &mut impl FnMut(&mut Self) -> Option<()>) -> Option<()> {
+        if let Some(tag) = &mut self.tag {
+            f(tag)?;
+        }
+        if self.fields.is_empty() {
+            if self.width == 0 {
+                return Some(());
+            }
+            return f(self);
+        }
+        for field in &mut self.fields {
+            field.leaves(f)?;
+        }
+        Some(())
+    }
+    fn write_tag(&self, index: usize, out: &mut Stream) -> Option<()> {
+        let tag = self.tag.as_ref()?;
+        let bits = if let Some((empty, value)) = self.niche {
+            if index != empty {
+                return Some(());
+            }
+            value
+        } else {
+            self.fields.get(index)?.discriminant
+        };
+        out.mov(tag, (255, bits));
+        Some(())
+    }
+    fn contains_enum(&self) -> bool {
+        self.tag.is_some() || self.fields.iter().any(Node::contains_enum)
+    }
+    fn pair(&self) -> Option<(&Node, &Node)> {
+        let [a, b] = self.fields.as_slice() else {
+            return None;
+        };
+        if [a, b]
+            .iter()
+            .any(|x| x.width == 0 || x.mode & 0x400 != 0 || x.width > 32)
+        {
+            return None;
+        }
+        Some(if a.offset < b.offset { (a, b) } else { (b, a) })
+    }
+    fn scalar(&self) -> Option<u32> {
+        self.fields.is_empty().then_some(self.slot)
+    }
+    fn transfer(&self, src: &Node, out: &mut Stream) -> Option<()> {
+        if self.tag.is_some()
+            || src.tag.is_some()
+            || self.fields.len() != src.fields.len()
+            || self.width != src.width
+        {
+            return None;
+        }
+        if self.fields.is_empty() {
+            out.mov(self, (src.slot, 0));
+        }
+        for (to, from) in self.fields.iter().zip(&src.fields) {
+            to.transfer(from, out)?;
+        }
+        Some(())
+    }
+    fn assign(&self, op: &Operand<'_>, vars: &[Node], out: &mut Stream) -> Option<()> {
+        match op {
+            Operand::Copy(p) | Operand::Move(p) => self.transfer(place(vars, *p)?, out),
+            Operand::Constant(_) if self.fields.is_empty() => {
+                out.mov(self, value(vars, op)?);
+                Some(())
+            }
+            _ => None,
+        }
+    }
+}
+fn place<'a>(vars: &'a [Node], p: Place<'_>) -> Option<&'a Node> {
+    let mut n = vars.get(p.local.index())?;
+    for proj in p.projection {
+        let index = match proj {
+            ProjectionElem::Downcast(_, v) if n.tag.is_some() => v.index(),
+            ProjectionElem::Field(f, _) if n.tag.is_none() => f.index(),
+            ProjectionElem::ConstantIndex {
+                offset,
+                from_end: false,
+                ..
+            } => offset.try_into().ok()?,
+            _ => return None,
+        };
+        n = n.fields.get(index)?;
+    }
+    Some(n)
+}
+fn value(vars: &[Node], op: &Operand<'_>) -> Option<Value> {
+    match op {
+        Operand::Copy(p) | Operand::Move(p) => Some((place(vars, *p)?.scalar()?, 0)),
+        Operand::Constant(c) => Some((
+            255,
+            c.const_
+                .try_to_scalar_int()?
+                .to_bits_unchecked()
+                .try_into()
+                .ok()?,
+        )),
+        _ => None,
+    }
+}
+struct Stream(Vec<u32>);
+impl Stream {
+    fn emit(&mut self, op: u32, d: u32, (a, x): Value, (b, y): Value) {
+        self.0.extend([
+            op,
+            d,
+            a,
+            b,
+            x as u32,
+            (x >> 32) as u32,
+            y as u32,
+            (y >> 32) as u32,
+        ]);
+    }
+    fn mov(&mut self, d: &Node, v: Value) {
+        self.emit(if d.width == 32 { 257 } else { 1 }, d.slot, v, ZERO);
+    }
+}
+pub fn lower<'t>(tcx: TyCtxt<'t>, b: &Body<'t>, modes: &[&PassMode]) -> Option<Vec<u32>> {
+    if modes.len() != b.arg_count + 1 || b.basic_blocks.len() > 32 || b.local_decls.len() > 64 {
+        return None;
+    }
+    let env = ty::TypingEnv::fully_monomorphized();
+    let cx = LayoutCx::new(tcx, env);
+    let mut out = Stream(vec![6, 0, 0, b.basic_blocks.len() as u32, 0]);
+    let mut vars = Vec::new();
+    let mut next = 5u32;
+    let mut fresh = || {
+        if next == 64 {
+            return None;
+        }
+        next += 1;
+        Some(next - 1)
+    };
+    let mut argc = 0;
+    let mut budget = 256;
+    for (i, decl) in b.local_decls.iter().enumerate() {
+        let layout = tcx.layout_of(env.as_query_input(decl.ty)).ok()?;
+        let mut n = Node::layout(&cx, layout, 0, &mut budget)?;
+        match modes.get(i).copied() {
+            Some(PassMode::Cast {
+                pad_i32_count: 0,
+                cast,
+            }) if cast.prefix.is_empty()
+                && cast.rest.unit.kind == rustc_abi::RegKind::Integer
+                && cast.rest.unit.size.bytes() <= 8
+                && cast.rest.total <= cast.rest.unit.size
+                && layout.size <= cast.rest.unit.size =>
+            {
+                let home = if i == 0 {
+                    out.emit(257, 0, ZERO, ZERO);
+                    0
+                } else {
+                    argc += 1;
+                    argc
+                };
+                if home > 3 {
+                    return None;
+                }
+                n.leaves(&mut |v| {
+                    v.slot = 0x80000080 | (v.offset << 8) | v.width | home;
+                    Some(())
+                })?;
+            }
+            Some(PassMode::Indirect { .. }) => {
+                argc += 1;
+                if argc > 4 || n.fields.is_empty() {
+                    return None;
+                }
+                n.leaves(&mut |v| {
+                    v.slot = 0x80000000 | (v.offset << 8) | v.width | argc;
+                    Some(())
+                })?;
+            }
+            Some(PassMode::Pair(..)) => {
+                let first = n.pair()?.0.offset;
+                if i == 0 {
+                    let second = fresh()?;
+                    n.leaves(&mut |v| {
+                        v.slot = if v.offset == first { 0 } else { second };
+                        Some(())
+                    })?;
+                } else {
+                    n.leaves(&mut |v| {
+                        v.slot = argc + if v.offset == first { 1 } else { 2 };
+                        Some(())
+                    })?;
+                    argc += 2;
+                }
+            }
+            Some(PassMode::Direct(_)) => {
+                n.scalar()?;
+                if i != 0 {
+                    if n.mode & 0x400 != 0 {
+                        out.0[2] |= 256 << argc;
+                    }
+                    argc += 1;
+                    n.slot = argc;
+                    // Win64 callers may leave the upper argument bits unspecified.
+                    let mask = match n.mode {
+                        0x800 => Some(255),
+                        0x1000 => Some(65535),
+                        _ if decl.ty.is_bool() => Some(1),
+                        _ => None,
+                    };
+                    if let Some(mask) = mask {
+                        out.emit(5, argc, (argc, 0), (255, mask));
+                    }
+                }
+            }
+            Some(_) => return None,
+            None if n.contains_enum() => return None,
+            None => n.leaves(&mut |v| {
+                v.slot = fresh()?;
+                Some(())
+            })?,
+        }
+        if argc > 4 {
+            return None;
+        }
+        // Incoming indirect data may be shared with a caller. Materialise a
+        // private copy before any mutation, including writes through projections.
+        if i > 0
+            && i <= b.arg_count
+            && b.basic_blocks.iter().any(|bb| {
+                bb.statements
+                    .iter()
+                    .any(|s| matches!(&s.kind,StatementKind::Assign(a) if a.0.local.index()==i))
+            })
+        {
+            if n.contains_enum() {
+                return None;
+            }
+            n.leaves(&mut |v| {
+                let src = v.slot;
+                v.slot = fresh()?;
+                out.mov(v, (src, 0));
+                Some(())
+            })?;
+        }
+        vars.push(n);
+    }
+    out.0[2] |= argc;
+    for (id, bb) in b.basic_blocks.iter().enumerate() {
+        out.emit(0, id as u32, ZERO, ZERO);
+        for stmt in &bb.statements {
+            let a = match &stmt.kind {
+                StatementKind::SetDiscriminant {
+                    place: p,
+                    variant_index: v,
+                } => {
+                    let dst = place(&vars, **p)?;
+                    dst.write_tag(v.index(), &mut out)?;
+                    continue;
+                }
+                StatementKind::Assign(a) => a,
+                StatementKind::StorageLive(_)
+                | StatementKind::StorageDead(_)
+                | StatementKind::Nop => continue,
+                _ => return None,
+            };
+            let dst = place(&vars, a.0)?;
+            match &a.1 {
+                Rvalue::Discriminant(p) => {
+                    let source = place(&vars, *p)?;
+                    let tag = source.tag.as_ref()?;
+                    if let Some((idx, invalid)) = source.niche {
+                        let op = if idx == 0 { 14 } else { 13 };
+                        out.emit(
+                            op | if tag.width == 32 { 256 } else { 0 },
+                            dst.scalar()?,
+                            (tag.slot, 0),
+                            (255, invalid),
+                        );
+                    } else {
+                        out.mov(dst, (tag.slot, 0));
+                    }
+                }
+                Rvalue::Use(op, _) => dst.assign(op, &vars, &mut out)?,
+                Rvalue::Aggregate(k, fields)
+                    if matches!(
+                        **k,
+                        AggregateKind::Tuple | AggregateKind::Array(..) | AggregateKind::Adt(..)
+                    ) =>
+                {
+                    let dst = if dst.tag.is_some() {
+                        let AggregateKind::Adt(_, v, ..) = **k else {
+                            return None;
+                        };
+                        let payload = dst.fields.get(v.index())?;
+                        dst.write_tag(v.index(), &mut out)?;
+                        payload
+                    } else {
+                        dst
+                    };
+                    if dst.fields.len() != fields.len() {
+                        return None;
+                    }
+                    for (to, op) in dst.fields.iter().zip(fields.iter()) {
+                        to.assign(op, &vars, &mut out)?;
+                    }
+                }
+                Rvalue::BinaryOp(op, args) => {
+                    let m = flags(args.0.ty(&b.local_decls, tcx))?;
+                    if m >= 0x800 {
+                        return None;
+                    }
+                    let code = crate::scalar::binary(*op, m)?;
+                    if code >= 32 {
+                        return None;
+                    }
+                    out.emit(
+                        code | m,
+                        dst.scalar()?,
+                        value(&vars, &args.0)?,
+                        value(&vars, &args.1)?,
+                    );
+                }
+                Rvalue::Cast(CastKind::IntToInt, op, t) => {
+                    let m = flags(op.ty(&b.local_decls, tcx))?;
+                    let to = flags(*t)?;
+                    if to >= 0x800 {
+                        out.emit(
+                            5,
+                            dst.scalar()?,
+                            value(&vars, op)?,
+                            (255, if to == 0x800 { 255 } else { 65535 }),
+                        );
+                        continue;
+                    }
+                    let code = if m == 0x200 && to & 256 != 0 {
+                        30
+                    } else {
+                        1 | (m & to & 256)
+                    };
+                    out.emit(code, dst.scalar()?, value(&vars, op)?, ZERO);
+                }
+                _ => return None,
+            }
+        }
+        match &bb.terminator.kind {
+            TerminatorKind::Unreachable => out.emit(22, 0, ZERO, ZERO),
+            TerminatorKind::Return => match modes[0] {
+                PassMode::Cast { .. } => out.emit(22, 0, (0, 0), ZERO),
+                PassMode::Indirect { .. } => out.emit(22, 0, (1, 0), ZERO),
+                PassMode::Pair(..) => {
+                    let (a, c) = vars[0].pair()?;
+                    out.emit(49, 0, (a.slot, 0), (c.slot, 0));
+                }
+                PassMode::Direct(_) => out.emit(22 | vars[0].mode, 0, (0, 0), ZERO),
+                _ => return None,
+            },
+            TerminatorKind::Goto { target, .. } => out.emit(20, target.index() as u32, ZERO, ZERO),
+            TerminatorKind::SwitchInt { discr, targets } => {
+                let m = flags(discr.ty(&b.local_decls, tcx))?;
+                if m & 0x400 != 0 {
+                    return None;
+                }
+                for (n, to) in targets.iter() {
+                    out.emit(
+                        21 | (m & 256),
+                        to.index() as u32,
+                        value(&vars, discr)?,
+                        (255, n.try_into().ok()?),
+                    );
+                }
+                out.emit(20, targets.otherwise().index() as u32, ZERO, ZERO);
+            }
+            _ => return None,
+        }
+        if out.0.len() > 5 + 96 * 8 {
+            return None;
+        }
+    }
+    out.0[1] = ((out.0.len() - 5) / 8) as u32;
+    Some(out.0)
+}

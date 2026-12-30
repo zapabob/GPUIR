@@ -11,12 +11,18 @@ __device__ void preserve(bool restore) {
         emit(0x44+i*8,0x24,64+i*8);
     }
 }
+// Packed aggregates occupy a register's home slot. Indirect arguments
+// instead hold the address of the record there.
+__device__ void field_base(unsigned slot) {
+    unsigned arg=slot&15;
+    if (slot&128) stack(0x48,0x8d,0x54,8+8*arg);
+    else if (arg==4) emit(0x4c,0x89,0xc2);
+    else stack(0x48,0x8b,0x54,8+8*arg);
+}
 __device__ void store_slot(unsigned slot, unsigned reg) {
     if (slot>=16) {
-        unsigned arg=slot&15;
-        if (arg==4) emit(0x4c,0x89,0xc2);
-        else stack(0x48,0x8b,0x54,8+8*arg);
-        unsigned width=slot&0xf0;
+        field_base(slot);
+        unsigned width=slot&0x70;
         if (width==32) byte(0x48);
         if (width==64) byte(0x66);
         emit(width==48?0x88:0x89,0x82);imm((slot>>8)&0x7fffff);
@@ -32,10 +38,8 @@ __device__ void load_slot(unsigned slot, unsigned reg, const unsigned* literal) 
     if (slot==255) {
         emit(0x48,0xb8+reg);imm(literal[0]);imm(literal[1]);
     } else if (slot>=16) {
-        unsigned arg=slot&15;
-        if (arg==4) emit(0x4c,0x89,0xc2);
-        else stack(0x48,0x8b,0x54,8+8*arg);
-        unsigned width=slot&0xf0;
+        field_base(slot);
+        unsigned width=slot&0x70;
         if (width==32) byte(0x48);
         if (width>=48) emit(0x0f,width==48?0xb6:0xb7);
         else byte(0x8b);
@@ -189,8 +193,9 @@ __device__ void scalar(Plan p,const unsigned* stream) {
                 if (op==23) store_slot(d,0);
                 continue;
             }
-            if (op==22 || op==46) {
-                // Rust's Poll<u32> uses EAX for the tag and EDX for the payload.
+            if (op==22 || op==46 || op==49) {
+                // Rust scalar pairs use RAX:RDX. Poll<u32> only needs EAX:EDX.
+                if (op==49) {load_slot(s[3],1,s+6);emit(0x48,0x89,0xca);}
                 if (op==46) {load_slot(s[3],1,s+6);emit(0x89,0xca);}
                 if (s[0]&1024) emit(0x66,0x48,0x0f,0x6e,0xc0);
                 if(frame) emit(0x48,0x83,0xc4,frame);

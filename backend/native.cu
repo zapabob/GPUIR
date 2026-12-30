@@ -122,7 +122,12 @@ static bool ok(cudaError_t status) {
     return false;
 }
 static bool valid_slot(unsigned s,unsigned argc) {
-    return s<64 || ((s>>31) && (s&0xf0)>=16 && (s&0xf0)<=64 && (s&15)>0 && (s&15)<=argc);
+    if (s<64) return true;
+    unsigned width=s&0x70, arg=s&15;
+    if (!(s>>31) || width<16 || width>64 || arg>argc) return false;
+    if (!(s&128)) return arg>0;
+    unsigned bytes=width==16?4:width==32?8:width==48?1:2;
+    return arg<4 && ((s>>8)&0x7fffff)+bytes<=8;
 }
 int main() {
     _setmode(_fileno(stdin),_O_BINARY);
@@ -154,7 +159,7 @@ int main() {
         for (unsigned i=0;i<p.a;i++) {
             const unsigned* s=words.data()+p.op+i*8;
             unsigned op=s[0]&255;
-            if ((s[0]&0xffff)>0x10ff || op>48 || (op==29 && s[6]>8)) return 1;
+            if ((s[0]&0xffff)>0x10ff || op>49 || (op==29 && s[6]>8)) return 1;
             if ((op==38 && (s[6]>4 || s[7]>0xfffffff)) || (op==39 && s[6]>3)) return 1;
             if ((op==40 || op==42 || op==43 || op==48) && (s[6]>4 || s[7]>=n)) return 1;
             if (op>=41 && op<=44 && s[6]>=3) return 1;

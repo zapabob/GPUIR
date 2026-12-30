@@ -24,7 +24,7 @@ __device__ bool allocate_slots(Plan plan,unsigned* stream) {
         for (unsigned i=plan.a;i--!=0;) {
             auto s=stream+8*i;
             unsigned op=s[0]&255;
-            Live out=(op==20 || op==22 || op==46 || (op>=25 && op<=28))?0:in[i+1];
+            Live out=(op==20 || op==22 || op==46 || op==49 || (op>=25 && op<=28))?0:in[i+1];
             if (branch(op)) out|=in[labels[s[1]]];
             Live def=assigns(op)?local_bit(s[1]):0;
             Live use=local_bit(s[2])|local_bit(s[3]);
