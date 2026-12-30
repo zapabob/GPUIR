@@ -13,6 +13,16 @@ use rustc_target::callconv::PassMode;
 
 pub fn unit(tcx: TyCtxt<'_>) -> Result<crate::bridge::Unit, String> {
     let split = crate::split::enabled();
+    let strict = crate::scalar::required();
+    if strict
+        && (split
+            || tcx.sess.opts.output_types.contains_key(&OutputType::Object)
+            || std::env::var_os("GPUIR_NATIVE").is_none())
+    {
+        return Err("GPU-only mode needs GPUIR_NATIVE and an unsplit rlib".into());
+    }
+    let mut programs = Vec::new();
+    let mut forwards = Vec::new();
     if split
         && (tcx.sess.opts.incremental.is_some()
             || tcx.sess.opts.output_types.contains_key(&OutputType::Object))
@@ -44,7 +54,7 @@ pub fn unit(tcx: TyCtxt<'_>) -> Result<crate::bridge::Unit, String> {
     let mut names = std::collections::BTreeSet::new();
     let mut called = std::collections::BTreeSet::new();
     for cgu in tcx.collect_and_partition_mono_items(()).codegen_units {
-        for item in cgu.items().keys() {
+        for (item, data) in cgu.items() {
             if split && !crate::split::selected(tcx, *item) {
                 continue;
             }
@@ -52,6 +62,23 @@ pub fn unit(tcx: TyCtxt<'_>) -> Result<crate::bridge::Unit, String> {
                 return Err("static or global assembly".into());
             };
             let did = instance.def_id();
+            // Primitive comparison calls are now instructions. Only discard internal
+            // copies of those methods, never a public symbol or a user implementation.
+            if strict
+                && !did.is_local()
+                && matches!(data.linkage, rustc_attr_ir::Linkage::Internal)
+                && matches!(tcx.def_kind(did), rustc_hir::def::DefKind::AssocFn)
+                && tcx.impl_of_assoc(did).is_some_and(|id| {
+                    let tr = tcx.impl_opt_trait_ref(id).map(|r| r.skip_binder().def_id);
+                    tr.is_some()
+                        && (tr == tcx.lang_items().partial_ord_trait()
+                            || tr == tcx.lang_items().eq_trait())
+                        && (tcx.type_of(id).skip_binder().is_integral()
+                            || tcx.type_of(id).skip_binder().is_floating_point())
+                })
+            {
+                continue;
+            }
             if !did.is_local()
                 || !matches!(instance.def, ty::InstanceKind::Item(_))
                 || !matches!(tcx.def_kind(did), rustc_hir::def::DefKind::Fn)
@@ -93,6 +120,39 @@ pub fn unit(tcx: TyCtxt<'_>) -> Result<crate::bridge::Unit, String> {
             if !names.insert(name.clone()) {
                 return Err("repeated codegen symbol".into());
             }
+            if strict
+                && abi.args.len() == body.arg_count
+                && matches!(abi.ret.mode, PassMode::Direct(_))
+                && abi.args.iter().enumerate().all(|(i, a)| {
+                    matches!(a.mode, PassMode::Direct(_))
+                        || (i == 0
+                            && matches!(a.mode, PassMode::Pair(..))
+                            && crate::scalar::pair(body))
+                })
+            {
+                // Preserve the closed-form reduction and register-resident loop
+                // optimisations before trying the general scalar instruction stream.
+                let specialised = body.args_iter().any(|a| body.local_decls[a].ty.is_ref())
+                    && lower(
+                        tcx,
+                        body,
+                        name.clone(),
+                        &mut std::collections::BTreeSet::new(),
+                    )
+                    .ok()
+                    .is_some_and(|g| crate::native::plan(&g).is_some());
+                if let Some(program) = (!specialised)
+                    .then(|| crate::scalar::lower(tcx, body))
+                    .flatten()
+                {
+                    programs.push((name, program));
+                    continue;
+                }
+                if let Some(target) = crate::scalar::forwarded(tcx, body) {
+                    forwards.push((name, target));
+                    continue;
+                }
+            }
             let graph =
                 lower(tcx, body, name.clone(), &mut called).map_err(|e| format!("{name}: {e}"))?;
             if abi.args.len() != graph.params
@@ -110,7 +170,14 @@ pub fn unit(tcx: TyCtxt<'_>) -> Result<crate::bridge::Unit, String> {
             graphs.push((graph, sig.abi() == ExternAbi::Rust, pair));
         }
     }
-    if graphs.is_empty() {
+    for (name, target) in forwards {
+        let (_, program) = programs
+            .iter()
+            .find(|(s, _)| *s == target)
+            .ok_or_else(|| format!("{name}: no direct CUDA target {target}"))?;
+        programs.push((name, program.clone()));
+    }
+    if graphs.is_empty() && programs.is_empty() {
         return Err("no eligible functions".into());
     }
     if !called.is_subset(&names) {
@@ -118,12 +185,14 @@ pub fn unit(tcx: TyCtxt<'_>) -> Result<crate::bridge::Unit, String> {
     }
     emit_unit(
         graphs,
+        programs,
         tcx.sess.opts.output_types.contains_key(&OutputType::Object),
     )
 }
 
 fn emit_unit(
     graphs: Vec<(Graph, bool, bool)>,
+    mut native: crate::native::Batch,
     object: bool,
 ) -> Result<crate::bridge::Unit, String> {
     use std::collections::{BTreeMap, BTreeSet};
@@ -172,7 +241,6 @@ fn emit_unit(
             }
         }
     }
-    let mut native = Vec::new();
     for (i, (mut graph, rust_abi, _)) in graphs.into_iter().enumerate() {
         graph.forwards_failure = checked.contains(&graph.name);
         if let Some(plan) = plans.get(&graph.name).copied().or_else(|| {
@@ -185,8 +253,14 @@ fn emit_unit(
             if !graph.checked() {
                 declarations.push_str(&format!("{};\n", graph.signature()?));
             }
-            native.push((graph.name.clone(), plan));
+            native.push((graph.name.clone(), plan.to_vec()));
             continue;
+        }
+        if crate::scalar::required() {
+            return Err(format!(
+                "{}: direct CUDA generation unavailable, no fallback permitted",
+                graph.name
+            ));
         }
         if graph.checked() {
             if !rust_abi || object {

@@ -1,6 +1,7 @@
 //! GPUIR Win64 rustc codegen backend. Build with the pinned rustc-dev toolchain.
 #![feature(rustc_private)]
 extern crate rustc_abi;
+extern crate rustc_attr_ir;
 extern crate rustc_codegen_llvm;
 extern crate rustc_codegen_ssa;
 extern crate rustc_driver;
@@ -23,6 +24,7 @@ mod bridge;
 mod graph;
 mod lower;
 mod native;
+mod scalar;
 mod split;
 
 struct Backend(Box<dyn CodegenBackend>);
@@ -71,13 +73,21 @@ impl CodegenBackend for Backend {
         let source = match lower::unit(tcx) {
             Ok(s) => s,
             Err(reason) => {
-                if !split::enabled() && std::env::var("GPUIR_ALLOW_LLVM").as_deref() == Ok("1") {
+                if !scalar::required()
+                    && !split::enabled()
+                    && std::env::var("GPUIR_ALLOW_LLVM").as_deref() == Ok("1")
+                {
                     eprintln!("GPUIR: LLVM fallback for entire crate: {reason}");
                     return self.0.codegen_crate(tcx);
                 }
                 tcx.sess.dcx().fatal(format!("GPUIR: {reason}"))
             }
         };
+        if scalar::required()
+            && (!source.only_native || !source.rust.is_empty() || source.native.is_empty())
+        {
+            tcx.sess.dcx().fatal("GPUIR: direct CUDA generation required for every function, adapters and fallback disabled");
+        }
         let outputs = Arc::clone(tcx.output_filenames(()));
         let name = format!("gpuir_{}", std::process::id());
         let obj = outputs.temp_path_for_cgu(OutputType::Object, &name);

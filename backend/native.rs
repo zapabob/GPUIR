@@ -7,7 +7,7 @@ use std::path::Path;
 use std::process::{Command, Stdio};
 
 pub type Plan = [u32; 5];
-pub type Batch = Vec<(String, Plan)>;
+pub type Batch = Vec<(String, Vec<u32>)>;
 type Plans = BTreeMap<String, Plan>;
 
 // Compose the effects of a chain of total, non-escaping updates of one exclusive
@@ -342,7 +342,9 @@ pub fn compile(batch: &Batch, path: &Path) -> std::io::Result<()> {
         .stdout(Stdio::piped())
         .spawn()?;
     let mut input = child.stdin.take().ok_or(Error::other("CUDA stdin"))?;
-    input.write_all(&(batch.len() as u32).to_le_bytes())?;
+    let extended = batch.iter().any(|(_, p)| p.len() > 5);
+    let header = batch.len() as u32 | if extended { 0x8000_0000 } else { 0 };
+    input.write_all(&header.to_le_bytes())?;
     for (_, p) in batch {
         for v in p {
             input.write_all(&v.to_le_bytes())?;
@@ -361,7 +363,7 @@ pub fn compile(batch: &Batch, path: &Path) -> std::io::Result<()> {
         let mut size = [0; 4];
         data.read_exact(&mut size)?;
         let len = u32::from_le_bytes(size) as usize;
-        if !(1..=192).contains(&len) || data.get(len - 1) != Some(&0xc3) {
+        if !(1..=4096).contains(&len) || data.get(len - 1) != Some(&0xc3) {
             return Err(Error::other("invalid CUDA leaf"));
         }
         if name.len() <= 8 {

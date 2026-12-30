@@ -4,6 +4,25 @@ GPUIR is an experimental Rust compiler back end for Windows x64. It uses an NVID
 
 The repository also includes a standalone command-line tool for exploring a small, typed intermediate representation shared by C and Rust. You can try it with Rust and Cargo alone.
 
+## Direct CUDA verification (unreleased)
+
+Run `dual-test.cmd` after installing the pinned toolchain described below. It requires both an RTX 3080 and an RTX 5060 Ti. The runner selects each card by UUID, checks the model and compute capability reported by the CUDA generator, and compares the resulting CPU code with Rust reference implementations. It fails if either device is missing. Each run writes its own logs under `target\dual`.
+
+To test another library, build the DLL and CUDA generator, then run these commands in Command Prompt.
+
+```bat
+set "GPUIR_NATIVE=%CD%\target\gpuir-native.exe"
+set "GPUIR_GPU_ONLY=1"
+call gpu-rustc.cmd --edition=2021 --crate-type=rlib -Copt-level=2 -Clto=off -Ccodegen-units=1 -Coverflow-checks=no --out-dir target examples\scalars.rs
+set "GPUIR_GPU_ONLY="
+```
+
+This mode requires CUDA to emit every function in the library. It rejects split builds, standalone object output, LLVM fallback and panic adapters. The host still runs rustc, checks types and borrows, prepares instructions and packages the object files. The test driver and the generated x86-64 code run on the CPU.
+
+The new path handles selected 32-bit and 64-bit signed and unsigned operations, floating-point arithmetic and comparisons, shifts, conversions, branches, loops, primitive generic comparisons, references and guarded slice access. The [examples](examples/scalars.rs) show the supported forms. It accepts at most four argument slots, 32 basic blocks and 96 instructions per function. Up to 14 MIR locals fit, including the return value. Floating-point operations and two-component arguments reduce that limit. The existing specialised paths have their own limits.
+
+Rust support remains partial. In particular, a bounds check that still needs a panic path, an arbitrary trait implementation, a destructor or an async state machine may prevent direct generation. Keep overflow checks enabled when required by your program.
+
 ## Try the command-line tool
 
 From the project directory in PowerShell, run

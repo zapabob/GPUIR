@@ -9,13 +9,14 @@
 struct Plan { uint32_t kind, a, b, c, op; };
 struct Code {
     uint32_t size;
-    uint8_t data[192];
+    uint8_t data[4096];
     __device__ void byte(unsigned v) {
         if (size < sizeof(data)) data[size] = static_cast<uint8_t>(v);
         ++size;
     }
     template<class... T> __device__ void emit(T... values) { (byte(values), ...); }
     __device__ void imm(unsigned v) { emit(v,v>>8,v>>16,v>>24); }
+    #include "scalar.cuh"
 
     // Sum a*i + b*step + c for i in 0..n, modulo 2^32.
     __device__ void sum(Plan p) {
@@ -79,12 +80,13 @@ struct Code {
         emit(0x44,0x89,0x09,0x89,0x02,0x44,p.op,0xc8,0xc3);
     }
 };
-__global__ void generate(const Plan* plans, Code* results, unsigned n) {
+__global__ void generate(const Plan* plans, Code* results, unsigned n,const unsigned* stream) {
     unsigned i=blockIdx.x*blockDim.x+threadIdx.x;
     if (i>=n) return;
     Code& code=results[i];
     code.size=0;
-    if (plans[i].kind==5) {
+    if (plans[i].kind==6) code.scalar(plans[i],stream+plans[i].op);
+    else if (plans[i].kind==5) {
         Plan p=plans[i];
         if (p.a!=1) {code.emit(0x69,0xc9);code.imm(p.a);}
         if (p.b!=1) {code.emit(0x69,0xd2);code.imm(p.b);}
@@ -101,25 +103,58 @@ static bool ok(cudaError_t status) {
     fprintf(stderr,"GPUIR CUDA: %s\n",cudaGetErrorString(status));
     return false;
 }
+static bool valid_slot(unsigned s,unsigned argc) {
+    return s<14 || ((s/16==1 || s/16==2) && (s&15)>0 && (s&15)<=argc);
+}
 int main() {
     _setmode(_fileno(stdin),_O_BINARY);
     _setmode(_fileno(stdout),_O_BINARY);
     unsigned n=0;
-    if (fread(&n,sizeof(n),1,stdin)!=1 || !n || n>65535) return 1;
+    if (fread(&n,sizeof(n),1,stdin)!=1) return 1;
+    bool extended=(n&0x80000000)!=0;
+    n&=0x7fffffff;
+    if (!n || n>65535) return 1;
     std::vector<Plan> input(n);
     std::vector<Code> output(n);
-    if (fread(input.data(),sizeof(Plan),n,stdin)!=n) return 1;
+    std::vector<unsigned> words;
+    for (auto& p:input) {
+        if (fread(&p,sizeof(Plan),1,stdin)!=1 || p.kind<1 || p.kind>6) return 1;
+        if (p.kind!=6) continue;
+        if (!extended || !p.a || p.a>96 || (p.b&255)>4 || p.b>0xf04 || !p.c || p.c>32) return 1;
+        p.op=static_cast<unsigned>(words.size());
+        words.resize(p.op+p.a*8);
+        if (fread(words.data()+p.op,sizeof(unsigned)*8,p.a,stdin)!=p.a) return 1;
+        unsigned labels=0;
+        for (unsigned i=0;i<p.a;i++) {
+            const unsigned* s=words.data()+p.op+i*8;
+            unsigned op=s[0]&255;
+            if (s[0]>1535 || (op>24 && op!=30)) return 1;
+            if ((op==0 || op==20 || op==21) ? s[1]>=p.c : !valid_slot(s[1],p.b&255)) return 1;
+            if ((!valid_slot(s[2],p.b&255) && s[2]!=255) || (!valid_slot(s[3],p.b&255) && s[3]!=255)) return 1;
+            if (op==0 && s[1]!=labels++) return 1;
+        }
+        if (labels!=p.c) return 1;
+    }
+    unsigned* stream=nullptr;
+    cudaDeviceProp device{};
+    if (!ok(cudaGetDeviceProperties(&device,0))) return 2;
+    fprintf(stderr,"GPUIR CUDA device=%s sm_%d%d\n",device.name,device.major,device.minor);
     Plan* plans=nullptr;
     Code* results=nullptr;
     if (!ok(cudaMalloc(&plans,n*sizeof(Plan)))) return 2;
     bool good=ok(cudaMalloc(&results,n*sizeof(Code))) &&
         ok(cudaMemcpy(plans,input.data(),n*sizeof(Plan),cudaMemcpyHostToDevice)) &&
         ok(cudaMemset(results,0,n*sizeof(Code)));
+    if (good && !words.empty()) {
+        const size_t bytes=words.size()*sizeof(unsigned);
+        good=ok(cudaMalloc(&stream,bytes)) && ok(cudaMemcpy(stream,words.data(),bytes,cudaMemcpyHostToDevice));
+    }
     if (good) {
-        generate<<<(n+63)/64,64>>>(plans,results,n);
+        generate<<<(n+63)/64,64>>>(plans,results,n,stream);
         good=ok(cudaGetLastError()) &&
             ok(cudaMemcpy(output.data(),results,n*sizeof(Code),cudaMemcpyDeviceToHost));
     }
+    if (stream) cudaFree(stream);
     if (results) cudaFree(results);
     cudaFree(plans);
     if (!good) return 2;

@@ -1,0 +1,111 @@
+// Included inside Code. The four Win64 home slots and volatile registers
+// hold MIR locals. Neither stack adjustment nor a call is needed.
+__device__ void store_slot(unsigned slot, unsigned reg) {
+    if (slot>=16) {
+        unsigned arg=slot&15;
+        if (arg==4) emit(0x4c,0x89,0xc2);
+        else emit(0x48,0x8b,0x54,0x24,8+8*arg);
+        if (slot>=32) byte(0x48);
+        emit(0x89,0x02);
+    } else if (slot < 4) {
+        emit(reg>=8?0x4c:0x48,0x89,0x44+((reg&7)<<3),0x24,8+slot*8);
+    } else if (slot < 8) {
+        emit(reg>=8?0x4d:0x49,0x89,0xc0+((reg&7)<<3)+slot-4);
+    } else {
+        emit(0x66,0x48,0x0f,0x6e,0xc0+((slot-8)<<3)+reg);
+    }
+}
+__device__ void load_slot(unsigned slot, unsigned reg, const unsigned* literal) {
+    if (slot==255) {
+        emit(0x48,0xb8+reg);imm(literal[0]);imm(literal[1]);
+    } else if (slot>=16) {
+        unsigned arg=slot&15;
+        if (arg==4) emit(0x4c,0x89,0xc2);
+        else emit(0x48,0x8b,0x54,0x24,8+8*arg);
+        if (slot>=32) byte(0x48);
+        emit(0x8b,0x02+(reg<<3));
+    } else if (slot < 4) {
+        emit(0x48,0x8b,0x44+(reg<<3),0x24,8+slot*8);
+    } else if (slot < 8) {
+        emit(0x49,0x8b,0xc0+(reg<<3)+slot-4);
+    } else {
+        emit(0x66,0x48,0x0f,0x7e,0xc0+((slot-8)<<3)+reg);
+    }
+}
+// Use XMM4 and XMM5 as scratch. Unordered comparisons must follow Rust's NaN rules.
+__device__ void floating(unsigned op,bool wide) {
+    if (op==1) return;
+    if (op==11) {emit(0x48,0x0f,0xba,0xf8,wide?63:31);return;}
+    emit(0x66,0x48,0x0f,0x6e,0xe0,0x66,0x48,0x0f,0x6e,0xe9);
+    if (op>=13 && op<=18) {
+        if (wide) byte(0x66);
+        emit(0x0f,0x2e,(op==15 || op==16)?0xec:0xe5);
+        if (op==13 || op==14) {
+            emit(0x0f,op==13?0x94:0x95,0xc0,0x0f,op==13?0x9b:0x9a,0xc2,op==13?0x20:0x08,0xd0);
+        } else emit(0x0f,(op==15 || op==17)?0x97:0x93,0xc0);
+        emit(0x0f,0xb6,0xc0);
+    } else {
+        emit(wide?0xf2:0xf3,0x0f,op==2?0x58:op==3?0x5c:op==4?0x59:0x5e,0xe5);
+        emit(0x66,0x48,0x0f,0x7e,0xe0);
+    }
+}
+__device__ void scalar(Plan p,const unsigned* stream) {
+    unsigned offsets[32]={};
+    // Near branches have a fixed width. The first pass determines every target.
+    for (unsigned pass=0;pass<2;pass++) {
+        size=0;
+        for (unsigned j=0;j<(p.b&255);j++) {
+            if (p.b&(256u<<j)) {
+                emit(0x66,0x48,0x0f,0x7e,0xc0+(j<<3));
+                store_slot(j+1,0);
+            } else store_slot(j+1,j<2?j+1:j+6);
+        }
+        for (unsigned i=0;i<p.a;i++) {
+            const unsigned* s=stream+i*8;
+            unsigned op=s[0]&255,d=s[1];
+            bool wide=(s[0]&256)!=0,sign=(s[0]&512)!=0;
+            if (op==0) {offsets[d]=size;continue;}
+            if (op==20) {byte(0xe9);imm(offsets[d]-size-4);continue;}
+            load_slot(s[2],0,s+4);
+            if (op==23 || op==24) {
+                if (op==24) load_slot(s[3],1,s+6);
+                load_slot(1,2,s+4);
+                if (wide) byte(0x48);
+                emit(op==23?0x8b:0x89,op==23?0x04:0x0c,wide?0xc2:0x82);
+                if (op==23) store_slot(d,0);
+                continue;
+            }
+            if (op==22) {
+                if (s[0]&1024) emit(0x66,0x48,0x0f,0x6e,0xc0);
+                byte(0xc3);continue;
+            }
+            if (op==30) {emit(0x48,0x63,0xc0);store_slot(d,0);continue;}
+            if ((op>=2 && op<=9) || (op>=13 && op<=19) || op==21) load_slot(s[3],1,s+6);
+            if (s[0]&1024) {floating(op,wide);store_slot(d,0);continue;}
+            if (wide && op!=1) byte(0x48);
+            switch(op) {
+            case 1: if (!wide) emit(0x89,0xc0);break;
+            case 2: emit(0x01,0xc8);break;
+            case 3: emit(0x29,0xc8);break;
+            case 4: emit(0x0f,0xaf,0xc1);break;
+            case 5: emit(0x21,0xc8);break;
+            case 6: emit(0x09,0xc8);break;
+            case 7: emit(0x31,0xc8);break;
+            case 8: emit(0xd3,0xe0);break;
+            case 9: emit(0xd3,sign?0xf8:0xe8);break;
+            case 10: emit(0xf7,0xd0);break;
+            case 11: emit(0xf7,0xd8);break;
+            case 12: emit(0x83,0xf0,1);break;
+            case 21: emit(0x39,0xc8,0x0f,0x84);imm(offsets[d]-size-4);continue;
+            default: {
+                unsigned cc=op==13?4:op==14?5:op==15?(sign?12:2):op==16?(sign?14:6):
+                            op==17?(sign?15:7):(sign?13:3);
+                emit(0x39,0xc8,0x0f,0x90+cc,0xc0,0x0f,0xb6,0xc0);
+            }
+            }
+            store_slot(d,0);
+        }
+        // A final backwards jump may be the last instruction in layout order.
+        byte(0xc3);
+    }
+}
