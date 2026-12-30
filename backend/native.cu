@@ -189,7 +189,9 @@ int main() {
             if (fread(s,12*sizeof(unsigned),p.a,stdin)!=p.a) return 1;
             Live defined=p.b==1 ? 2 : 6;
             for (unsigned j=0;j<p.a;++j,s+=12) {
-                if (!s[0] || s[0]>9 || s[1]>=64 || (j+1==p.a && s[1]!=0)) return 1;
+                if (!s[0] || s[0]>15 || s[1]>=64 || (j+1==p.a && s[1]!=0)) return 1;
+                if (s[0]==15 && (s[1]!=s[2] || s[3]!=255 || j+1==p.a ||
+                    (s[8]!=26 && s[8]!=27 && s[8]!=43 && s[8]!=44))) return 1;
                 for (unsigned k=2;k<4;k++)
                     if (s[k]!=255 && (s[k]>=64 || !(defined&(1ULL<<s[k])))) return 1;
                 defined|=1ULL<<s[1];

@@ -72,6 +72,24 @@ pub fn signed_residue(value: i128, divisor: i128) -> i128 {
     value % divisor
 }
 #[inline(never)]
+pub fn combined(a: u128, b: u128) -> u128 {
+    let d = b ^ 1;
+    let q = a.wrapping_mul(b) / d;
+    (q ^ b).wrapping_add(a % d)
+}
+#[inline(never)]
+pub fn signed_combined(a: i128, b: i128) -> i128 {
+    let q = a / b;
+    q.wrapping_mul(a % b).wrapping_add(a)
+}
+#[inline(never)]
+pub fn successive(a: i128, b: i128) -> i128 {
+    let d = b.wrapping_add(1);
+    let r = a % d;
+    let q = a / b;
+    r.wrapping_sub(q)
+}
+#[inline(never)]
 pub fn shared(a: u128, b: u128) -> u128 {
     let x = a ^ b;
     let y = a.wrapping_mul(x);

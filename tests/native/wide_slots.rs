@@ -51,8 +51,15 @@ fn main() {
         generate(uuid, &[[1, 0, 3, 2]], 1);
         generate(uuid, &[[1, 0, 64, 2]], 1);
         generate(uuid, &[[1, 1, 1, 2]], 1);
+        // A guard requires a known panic kind and a successor instruction.
+        generate(uuid, &[[15, 1, 1, 255], [1, 0, 1, 2]], 1);
+        generate(uuid, &[[15, 0, 1, 255]], 1);
+        generate(uuid, &[[16, 0, 1, 2]], 1);
         generate(uuid, &[[1, 0, 1, 2]; 48], 0);
         generate(uuid, &[[1, 0, 1, 2]; 49], 1);
+        // Signed division expands far enough to overflow the 4 KiB code buffer
+        // even though the request is within the instruction count limit.
+        generate(uuid, &[[12, 0, 1, 2]; 48], 3);
         println!("{model} passed frame, liveness and stream limits");
     }
 }

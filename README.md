@@ -104,7 +104,7 @@ With `GPUIR_GPU_ONLY=1`, every function in the library must use direct CUDA gene
 
 Run `dual-test.cmd` after installing the pinned toolchain. The [runner](bench/dual.rs) selects each card by UUID and checks the model and compute capability reported by CUDA. It requires both models listed above. Set `GPUIR_NVME_DIR` to your NVMe scratch directory to put the test libraries, executables and results under its `dual` subdirectory. The default is `target\dual`. Unlike the peer transfer test, the dual runner does not check the storage bus.
 
-On the development branch, **121 functions passed on each card**, counting the functions tested under both panic strategies once. All 15 generated COFF objects matched byte for byte, including their relocations and unwind records. The suite also checks that four unsupported crates fail to compile.
+On the development branch, **124 functions passed on each card**, counting the functions tested under both panic strategies once. All 15 generated COFF objects matched byte for byte, including their relocations and unwind records. The suite also checks that four unsupported crates fail to compile.
 
 | Area | What the tests cover |
 | --- | --- |
@@ -129,8 +129,8 @@ The test checks all 65,534 synthetic relocation records at the supported limit. 
 - The general instruction path accepts up to four logical arguments, 32 basic blocks and 96 instructions per function. It shares seven temporary slots between values with disjoint lifetimes. Specialised paths have their own limits.
 - The aggregate path requires constant array indices and at most four argument registers, including any hidden return pointer. It rejects packed records.
 - [Wide arithmetic](tests/native/wide.rs) supports straight-line expressions on `u128` or `i128` values, including wrapping addition, subtraction and multiplication, bitwise operations, negation and shifts. For example, `let x = a ^ b; a.wrapping_mul(x).wrapping_add(b >> 17) ^ x` uses the same intermediate twice.
-- The [CUDA allocator](backend/wide_sequence.cuh) reuses each pair of stack slots after its last use. This path accepts one or two arguments of the result type, a single MIR block, up to 48 operations and 64 locals including the result. It can keep seven 128-bit values live at once. The [boundary tests](tests/native/wide_slots.rs) exercise these limits directly. Division and remainder use the separate path below.
-- For `a / b` and `a % b` with two `u128` or two `i128` arguments, [CUDA](backend/wide_div.cuh) emits a Win64 division loop. The signed quotient rounds towards zero and the remainder takes the dividend's sign. Zero divisors and the signed pair `i128::MIN`, `-1` trigger a Rust panic at the source expression. The recogniser accepts the compiler's standard checks and rejects additional user assertions.
+- The [CUDA allocator](backend/wide_sequence.cuh) reuses each pair of stack slots after its last use. This path accepts one or two arguments of the result type and a linear chain of MIR blocks. It supports up to 48 instructions including checks, 64 locals including the result, seven live pairs and 4,096 bytes of machine code. The [boundary tests](tests/native/wide_slots.rs) exercise these limits directly.
+- Expressions may combine division and remainder with other operations, as in `(a / b).wrapping_mul(a % b)`. The [Win64 division loop](backend/wide_div.cuh) rounds the signed quotient towards zero. The remainder takes the dividend's sign. The back end preserves the order and source locations of Rust's checks for zero divisors and signed overflow. A check shared by several operations runs once. Arbitrary user assertions, loops and conditional joins remain outside this wide arithmetic path.
 - The tested futures return `Poll<u32>` and may await a child backed by a single boolean. Arbitrary coroutine layouts, trait implementations and destructors that can panic remain outside the tested subset.
 
 ## Explore the IR

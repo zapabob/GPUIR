@@ -38,31 +38,39 @@ impl Sites {
         let mut scope = Cleanup::default();
         let mut begin = Vec::new();
         let mut count = read_word(data)?;
-        if program[0] == 8 {
-            if count != 0 {
-                return Err(Error::other("unexpected wide sequence fixup"));
-            }
-            return Ok(scope);
-        }
         if count > 48 {
             return Err(Error::other("too many CUDA panic sites"));
         }
-        if program[0] == 7 && (10..=13).contains(&program[1]) {
-            let expected = if program[1] >= 12 { 2 } else { 1 };
-            if count != expected {
+        if program[0] == 8 || (program[0] == 7 && (10..=13).contains(&program[1])) {
+            let framed = program[0] == 8;
+            let branch = if framed { 0xe8 } else { 0xe9 };
+            let checks: Vec<_> = if framed {
+                program[5..]
+                    .as_chunks::<12>()
+                    .0
+                    .iter()
+                    .filter(|s| s[0] == 15)
+                    .map(|s| (s[8], s[9]))
+                    .collect()
+            } else {
+                let n = if program[1] >= 12 { 2 } else { 1 };
+                (0..n)
+                    .map(|i| ([26, 43][i] + (program[1] & 1), program[5 + i]))
+                    .collect()
+            };
+            if count as usize != checks.len() {
                 return Err(Error::other("missing wide division panic"));
             }
             let mut previous = 0;
-            for (i, &pos) in program[5..5 + expected as usize].iter().enumerate() {
+            for (kind, pos) in checks {
                 let off = read_word(data)? as usize;
                 if off < previous + 8
                     || code.get(off - 8..off + 4)
-                        != Some(&[0x48, 0x8d, 0x0d, 0, 0, 0, 0, 0xe9, 0, 0, 0, 0])
+                        != Some(&[0x48, 0x8d, 0x0d, 0, 0, 0, 0, branch, 0, 0, 0, 0])
                 {
                     return Err(Error::other("invalid wide panic fixup"));
                 }
                 previous = off + 4;
-                let kind = [26, 43][i] + (program[1] & 1);
                 self.locations.push((base + off as u32, kind, pos));
             }
             return Ok(scope);

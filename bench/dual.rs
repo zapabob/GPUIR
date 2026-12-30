@@ -27,7 +27,7 @@ fn check(dir: &Path, uuid: &str, name: &str, arch: &str) -> Result<()> {
         ("features_abort", "features", 12),
         ("checked", "checked", 3),
         ("integer_checks", "integer_checks", 8),
-        ("wide", "wide", 23),
+        ("wide", "wide", 26),
         ("callbacks", "callbacks", 7),
         ("guards", "guards", 6),
         ("futures", "futures", 8),
@@ -98,7 +98,7 @@ fn check(dir: &Path, uuid: &str, name: &str, arch: &str) -> Result<()> {
             "futures" => 5,
             "features" | "features_abort" => 3,
             "scalars" => 1,
-            "wide" => 5,
+            "wide" => 8,
             _ => 0,
         };
         if !result.status.success()

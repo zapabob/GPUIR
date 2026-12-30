@@ -26,8 +26,19 @@ __device__ bool wide_sequence(Plan p,const unsigned* stream) {
     for (unsigned i=0;i<p.a;i++) {
         const unsigned* s=stream+12*i;
         wide_load(false,s[2],s+4,slots);
+        if (s[0]==15) {
+            // assert(!cond). Its successor keeps all previously live slots.
+            emit(0x84,0xc9,0x74,12);
+            wide_panic(true);
+            continue;
+        }
         wide_load(true,s[3],s+8,slots);
-        wide(s[0]);
+        if (s[0]==14) {
+            // Equality over both halves, with a canonical zero-extended bool.
+            emit(0x4c,0x31,0xc1,0x4c,0x31,0xca,0x48,0x09,0xd1);
+            emit(0x0f,0x94,0xc0,0x0f,0xb6,0xc0,0x31,0xd2);
+        } else if (s[0]>=10) wide_div(s[0]>=12,s[0]&1,true);
+        else wide(s[0]);
         if (i+1==p.a || !(after[i]&local_bit(s[1]))) continue;
         // Both sources are in registers. Reuse a dying source even for x=x+y.
         unsigned free_slots=0x7f;

@@ -3,6 +3,23 @@ fn check(a: u128, b: u128) {
     assert_eq!(catch_unwind(|| wide::quotient(a, b)).ok(), a.checked_div(b));
     assert_eq!(catch_unwind(|| wide::residue(a, b)).ok(), a.checked_rem(b));
     let (x, y) = (a as i128, b as i128);
+    let d = b ^ 1;
+    assert_eq!(
+        catch_unwind(|| wide::combined(a, b)).ok(),
+        a.wrapping_mul(b)
+            .checked_div(d)
+            .map(|q| (q ^ b).wrapping_add(a % d))
+    );
+    assert_eq!(
+        catch_unwind(|| wide::signed_combined(x, y)).ok(),
+        x.checked_div(y)
+            .map(|q| q.wrapping_mul(x % y).wrapping_add(x))
+    );
+    assert_eq!(
+        catch_unwind(|| wide::successive(x, y)).ok(),
+        x.checked_rem(y.wrapping_add(1))
+            .and_then(|r| x.checked_div(y).map(|q| r.wrapping_sub(q)))
+    );
     let shared = a ^ b;
     assert_eq!(
         wide::shared(a, b),
@@ -103,9 +120,10 @@ fn main() {
         // Full-width random divisors rarely give a quotient larger than a word.
         check(a, (x as u32 | 1) as u128);
     }
+    assert!(std::panic::catch_unwind(|| wide::successive(i128::MIN, -2)).is_err());
     std::panic::set_hook(hook);
     let panics = PANICS.lock().unwrap();
-    assert_eq!(panics.len(), 30);
+    assert_eq!(panics.len(), 60);
     for (detail, file, line) in panics.iter() {
         assert!(file.replace('\\', "/").ends_with("examples/wide.rs"));
         let source = include_str!("../../examples/wide.rs")
@@ -113,7 +131,14 @@ fn main() {
             .nth(*line as usize - 1)
             .unwrap()
             .trim();
-        assert!(matches!(source, "value / divisor" | "value % divisor"));
+        assert!(matches!(
+            source,
+            "value / divisor"
+                | "value % divisor"
+                | "let q = a.wrapping_mul(b) / d;"
+                | "let q = a / b;"
+                | "let r = a % d;"
+        ));
         assert!(
             detail.contains(if source.contains('/') {
                 "divide"
@@ -128,7 +153,7 @@ fn main() {
             .iter()
             .filter(|(msg, _, _)| msg.contains("overflow"))
             .count(),
-        2
+        4
     );
-    println!("65536 full-width and 65536 small-divisor pairs, 49 boundary pairs and 30 located panics passed");
+    println!("65536 full-width and 65536 small-divisor pairs, 49 boundary pairs and 60 located panics passed");
 }

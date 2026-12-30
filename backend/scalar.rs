@@ -233,13 +233,13 @@ pub fn wide_integer(body: &Body<'_>) -> Option<Vec<u32>> {
         return None;
     }
     if body.basic_blocks.len() != 1 {
-        return wide_division(body);
+        return wide_division(body).or_else(|| wide_sequence(body));
     }
     let bb = &body.basic_blocks[START_BLOCK];
     if !matches!(bb.terminator.kind, TerminatorKind::Return) {
         return None;
     }
-    wide_leaf(body, bb).or_else(|| wide_sequence(body, bb))
+    wide_leaf(body, bb).or_else(|| wide_sequence(body))
 }
 
 fn wide_op(op: BinOp, signed: bool) -> Option<u32> {
@@ -266,41 +266,115 @@ fn wide_source(x: &Operand<'_>) -> Option<(u32, u128)> {
 
 // Keep MIR locals virtual. The CUDA thread computes live ranges and allocates
 // pairs of machine words after the whole expression is available.
-fn wide_sequence(body: &Body<'_>, bb: &BasicBlockData<'_>) -> Option<Vec<u32>> {
+fn wide_sequence(body: &Body<'_>) -> Option<Vec<u32>> {
     let t = body.return_ty();
-    if body.local_decls.len() > 64 || body.local_decls.iter().any(|d| d.ty != t) {
+    if body.local_decls.len() > 64
+        || body.args_iter().any(|i| body.local_decls[i].ty != t)
+        || body
+            .local_decls
+            .iter()
+            .any(|d| d.ty != t && !d.ty.is_bool())
+    {
         return None;
     }
     let signed = matches!(t.kind(), ty::Int(_));
     let mut plan = vec![8, 0, body.arg_count as u32, 0, 0];
-    for stmt in &bb.statements {
-        let a = match &stmt.kind {
-            StatementKind::StorageLive(_)
-            | StatementKind::StorageDead(_)
-            | StatementKind::StorageAlloc(_) => continue,
-            StatementKind::Assign(a) => a,
-            _ => return None,
-        };
-        let dst = slot(a.0)?;
-        let (op, (left, x), (right, y)) = match &a.1 {
-            Rvalue::BinaryOp(op, args) => (
-                wide_op(*op, signed)?,
-                wide_source(&args.0)?,
-                wide_source(&args.1)?,
-            ),
-            Rvalue::UnaryOp(UnOp::Not, v) => (5, wide_source(v)?, (255, u128::MAX)),
-            Rvalue::UnaryOp(UnOp::Neg, v) => (2, (255, 0), wide_source(v)?),
-            Rvalue::Use(v, _) => (1, wide_source(v)?, (255, 0)),
-            _ => return None,
-        };
-        if plan[1] >= 48 {
+    let mut block = START_BLOCK;
+    // Walk the success edges, which need not follow block numbering. Only
+    // linear chains are safe to flatten without merging local definitions.
+    let mut visited = 0u64;
+    loop {
+        if block.index() >= 64 || visited & (1u64 << block.index()) != 0 {
             return None;
         }
-        plan.extend([op, dst, left, right]);
-        for value in [x, y] {
-            plan.extend((0..4).map(|i| (value >> (32 * i)) as u32));
+        visited |= 1u64 << block.index();
+        let bb = &body.basic_blocks[block];
+        for stmt in &bb.statements {
+            let a = match &stmt.kind {
+                StatementKind::StorageLive(_)
+                | StatementKind::StorageDead(_)
+                | StatementKind::StorageAlloc(_) => continue,
+                StatementKind::Assign(a) => a,
+                _ => return None,
+            };
+            let dst = slot(a.0)?;
+            let (op, (left, x), (right, y)) = match &a.1 {
+                Rvalue::BinaryOp(op, args) => (
+                    match op {
+                        BinOp::Div => {
+                            if signed {
+                                12
+                            } else {
+                                10
+                            }
+                        }
+                        BinOp::Rem => {
+                            if signed {
+                                13
+                            } else {
+                                11
+                            }
+                        }
+                        BinOp::Eq => 14,
+                        _ => wide_op(*op, signed)?,
+                    },
+                    wide_source(&args.0)?,
+                    wide_source(&args.1)?,
+                ),
+                Rvalue::UnaryOp(UnOp::Not, v) => (
+                    5,
+                    wide_source(v)?,
+                    (
+                        255,
+                        if body.local_decls[a.0.local].ty.is_bool() {
+                            1
+                        } else {
+                            u128::MAX
+                        },
+                    ),
+                ),
+                Rvalue::UnaryOp(UnOp::Neg, v) => (2, (255, 0), wide_source(v)?),
+                Rvalue::Use(v, _) => (1, wide_source(v)?, (255, 0)),
+                _ => return None,
+            };
+            if plan[1] >= 48 {
+                return None;
+            }
+            plan.extend([op, dst, left, right]);
+            for value in [x, y] {
+                plan.extend((0..4).map(|i| (value >> (32 * i)) as u32));
+            }
+            plan[1] += 1;
         }
-        plan[1] += 1;
+        match &bb.terminator.kind {
+            TerminatorKind::Return => break,
+            TerminatorKind::Goto { target, .. } => block = *target,
+            TerminatorKind::Assert {
+                cond,
+                expected: false,
+                msg,
+                target,
+                unwind: UnwindAction::Continue | UnwindAction::Unreachable,
+                ..
+            } => {
+                let kind = match &**msg {
+                    AssertKind::DivisionByZero(_) => 26,
+                    AssertKind::RemainderByZero(_) => 27,
+                    AssertKind::Overflow(BinOp::Div, ..) => 43,
+                    AssertKind::Overflow(BinOp::Rem, ..) => 44,
+                    _ => return None,
+                };
+                let flag = operand(cond)?.0;
+                if flag >= 64 || plan[1] >= 48 {
+                    return None;
+                }
+                let pos = bb.terminator.source_info.span.source_callsite().lo().0;
+                plan.extend([15, flag, flag, 255, 0, 0, 0, 0, kind, pos, 0, 0]);
+                plan[1] += 1;
+                block = *target;
+            }
+            _ => return None,
+        }
     }
     (plan[1] > 0 && plan[plan.len() - 11] == 0).then_some(plan)
 }

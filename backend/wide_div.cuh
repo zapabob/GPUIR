@@ -1,6 +1,6 @@
-// Included inside Code. Keep RSP unchanged for leaf unwinding and panic tail calls.
-__device__ void wide_panic() {
-    emit(0x48,0x8d,0x0d); imm(0); byte(0xe9);
+// Leaves tail-jump. Sequences need a return address for Win64 unwinding.
+__device__ void wide_panic(bool framed=false) {
+    emit(0x48,0x8d,0x0d); imm(0); byte(framed?0xe8:0xe9);
     sites[site_count++]=size; imm(0);
 }
 
@@ -9,21 +9,27 @@ __device__ void negate_pair() {
     emit(0x48,0xf7,0xd8,0x48,0x83,0xd2,0,0x48,0xf7,0xda);
 }
 
-__device__ void wide_div(bool sign,bool remainder) {
+__device__ void wide_div(bool sign,bool remainder,bool framed=false) {
     emit(0x48,0x89,0xc8); // dividend RDX:RAX, divisor R9:R8
-    emit(0x4c,0x89,0xc1,0x4c,0x09,0xc9,0x75,12);
-    wide_panic();
-    if (sign) {
+    // A sequence emits each MIR assertion separately, before its successor.
+    if (!framed) {
+        emit(0x4c,0x89,0xc1,0x4c,0x09,0xc9,0x75,12);
+        wide_panic();
+    }
+    if (sign && !framed) {
         // MIN / -1 and MIN % -1 both panic. Clear only the dividend sign bit
         // by toggling it, then combine all four mismatches.
         emit(0x48,0x89,0xd1,0x48,0x0f,0xba,0xf9,63,0x48,0x09,0xc1);
         emit(0x4d,0x89,0xc2,0x4d,0x21,0xca,0x49,0xf7,0xd2);
         emit(0x4c,0x09,0xd1,0x75,12);
         wide_panic();
-        // Save the result sign in the incoming Win64 home area.
+    }
+    // In a sequence the seven live pairs occupy bytes 0..111.
+    unsigned sign_slot=framed?112:8;
+    if (sign) {
         emit(0x48,0x89,0xd1);
         if (!remainder) emit(0x4c,0x31,0xc9);
-        emit(0x48,0x89,0x4c,0x24,8);
+        emit(0x48,0x89,0x4c,0x24,sign_slot);
         emit(0x48,0x85,0xd2,0x79,10);
         negate_pair();
         emit(0x4d,0x85,0xc9,0x79,10);
@@ -39,8 +45,8 @@ __device__ void wide_div(bool sign,bool remainder) {
     emit(0xff,0xc9,0x75); byte(loop-size-1);
     if (remainder) emit(0x4c,0x89,0xd0,0x4c,0x89,0xda);
     if (sign) {
-        emit(0x80,0x7c,0x24,15,0,0x79,10);
+        emit(0x80,0x7c,0x24,sign_slot+7,0,0x79,10);
         negate_pair();
     }
-    byte(0xc3);
+    if (!framed) byte(0xc3);
 }
