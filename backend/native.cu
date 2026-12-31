@@ -232,17 +232,18 @@ int main() {
             Live defined=p.b==1 ? 2 : 6;
             unsigned checks=0;
             for (unsigned j=0;j<p.a;++j,s+=12) {
-                if (!s[0] || s[0]==16 || s[0]>28 || (s[1]&255)>=64 || (s[1]>>8)>8) return 1;
-                if ((s[0]>=26 || s[0]==15) && s[1]>=64) return 1;
+                if (!s[0] || s[0]==16 || s[0]>38 || (s[1]&255)>=64 || (s[1]>>8)>8) return 1;
+                const bool control=s[0]>=26 && s[0]<=28;
+                if ((control || s[0]==15 || s[0]>=29) && s[1]>=64) return 1;
                 if (!p.c && (s[0]>=26 || (j+1==p.a && s[1]!=0))) return 1;
-                if (p.c && j+1==p.a && s[0]<26) return 1;
+                if (p.c && j+1==p.a && !control) return 1;
                 if (s[0]==26 && (s[4]>=p.a || s[2]!=255)) return 1;
                 if (s[0]==27 && (s[4]>=p.a || s[5]>=p.a || s[2]>=64)) return 1;
                 if (s[0]==28 && s[2]!=0) return 1;
-                if (s[0]>=26 && s[3]!=255) return 1;
+                if (control && s[3]!=255) return 1;
                 if (s[0]==15 && ++checks>site_limit) return 1;
                 if (s[0]==15 && (s[1]!=s[2] || s[3]!=255 || j+1==p.a ||
-                    (s[8]!=26 && s[8]!=27 && s[8]!=43 && s[8]!=44))) return 1;
+                    (s[8]!=26 && s[8]!=27 && (s[8]<40 || s[8]>45)))) return 1;
                 for (unsigned k=2;k<4;k++)
                     if (s[k]!=255 && (s[k]>=64 || (!p.c && !(defined&(1ULL<<s[k]))))) return 1;
                 defined|=1ULL<<(s[1]&255);

@@ -60,7 +60,7 @@ __device__ bool wide_slots(Plan p,const unsigned* stream,unsigned* slots,bool* s
             if (s[0]==27) out=in[s[4]]|in[s[5]];
             if (s[0]==28) out=0;
             unsigned dst=s[1]&255;
-            Live def=s[0]<26 && s[0]!=15 ? local_bit(dst) : 0;
+            Live def=(s[0]<26 || s[0]>=29) && s[0]!=15 ? local_bit(dst) : 0;
             Live next=(out&~def)|local_bit(s[2])|local_bit(s[3]);
             if (next!=in[i]) {in[i]=next;changed=true;}
             store[i]=(out&def)!=0;
@@ -77,7 +77,7 @@ __device__ bool wide_slots(Plan p,const unsigned* stream,unsigned* slots,bool* s
         incoming=args;
         for (unsigned i=0;i<p.a;i++) {
             const unsigned* s=stream+12*i;
-            if (s[0]<26 && s[0]!=15) incoming&=~local_bit(s[1]&255);
+            if ((s[0]<26 || s[0]>=29) && s[0]!=15) incoming&=~local_bit(s[1]&255);
         }
         unsigned off=128;
         for (unsigned v=1;v<=p.b;v++) {
@@ -141,6 +141,49 @@ __device__ void wide_return() {
     if (frame==120) emit(0x48,0x83,0xc4,120);
     else {emit(0x48,0x81,0xc4);imm(frame);}
     byte(0xc3);
+}
+
+__device__ void wide_mul_overflow(bool sign) {
+    // Work with magnitudes. Slot 112 is outside all seven live pairs.
+    if (sign) {
+        emit(0x48,0x89,0xd0,0x4c,0x31,0xc8,0x48,0x89,0x44,0x24,112);
+        emit(0x48,0x89,0xc8,0x48,0x85,0xd2,0x79,10);
+        negate_pair();
+        emit(0x48,0x89,0xc1,0x4d,0x85,0xc9,0x79,10);
+        emit(0x49,0xf7,0xd8,0x49,0x83,0xd1,0,0x49,0xf7,0xd9);
+    }
+    // Two nonzero upper halves already exceed 128 bits. Otherwise
+    // there is at most one nonzero cross product to add to the high word.
+    unsigned fail[5],n=0;
+    emit(0x4d,0x89,0xc3,0x48,0x89,0xd0,0x4d,0x85,0xc9,0x74,11);
+    emit(0x48,0x85,0xd2,0x75);fail[n++]=size;byte(0);
+    emit(0x4c,0x89,0xc8,0x49,0x89,0xcb);
+    emit(0x49,0xf7,0xe3,0x48,0x85,0xd2,0x75);fail[n++]=size;byte(0);
+    emit(0x49,0x89,0xc3,0x48,0x89,0xc8,0x49,0xf7,0xe0);
+    emit(0x4c,0x01,0xda,0x72);fail[n++]=size;byte(0);
+    if (sign) {
+        // A magnitude of exactly 2^127 fits only for a negative result.
+        emit(0x79,15,0x48,0xd1,0xe2,0x48,0x09,0xc2,0x75);fail[n++]=size;byte(0);
+        emit(0x80,0x7c,0x24,119,0,0x79);fail[n++]=size;byte(0);
+    }
+    emit(0x31,0xc0,0xeb,5);
+    for (unsigned j=0;j<n;j++) if (fail[j]<capacity) dst[fail[j]]=uint8_t(size-fail[j]-1);
+    byte(0xb8);imm(1);emit(0x31,0xd2);
+}
+
+__device__ void wide_checked(unsigned op) {
+    if (op==33 || op==34) {wide_mul_overflow(op==34);return;}
+    const bool flag=op>=35;
+    const unsigned mode=op-(flag?35:29);
+    const bool sign=mode>=2,sub=mode&1;
+    wide(sub?2:1);
+    // ADC/SBB on the upper word sets the full-width overflow and carry.
+    if (flag) emit(0x0f,sign?0x90:0x92,0xc0,0x0f,0xb6,0xc0,0x31,0xd2);
+    else if (sign) {
+        // On overflow the wrapped sign is opposite to the required endpoint.
+        emit(0x71,12,0x48,0xc1,0xfa,63,0x48,0x89,0xd0,0x48,0x0f,0xba,0xfa,63);
+    } else if (sub) emit(0x73,4,0x31,0xc0,0x31,0xd2);
+    else emit(0x73,6,0x48,0x19,0xc0,0x48,0x89,0xc2);
 }
 
 __device__ bool wide_sequence(Plan p,const unsigned* stream) {
@@ -209,7 +252,8 @@ __device__ bool wide_sequence(Plan p,const unsigned* stream) {
         unsigned type=s[1]>>8,dst=s[1]&255;
         if (type && s[0]>=7 && s[0]<=9)
             emit(0x41,0x83,0xe0,(8u<<((type-1)&3))-1);
-        if (s[0]>=18) wide_compare(s[0]);
+        if (s[0]>=29) wide_checked(s[0]);
+        else if (s[0]>=18) wide_compare(s[0]);
         else if (s[0]==14 || s[0]==17) {
             // Equality over both halves, with a canonical zero-extended bool.
             emit(0x4c,0x31,0xc1,0x4c,0x31,0xca,0x48,0x09,0xd1);
@@ -220,7 +264,9 @@ __device__ bool wide_sequence(Plan p,const unsigned* stream) {
         if (i+1==p.a || !store[i]) continue;
         wide_store(slots[dst]);
     }
-    if (!p.c) wide_return();
+    // MIR can place a cold block after the last return. Keep the required
+    // terminal epilogue even when the final branch jumps backwards.
+    if (!p.c || stream[12*(p.a-1)]!=28) wide_return();
     if (size>capacity) return size<=code_limit;
     for (unsigned i=0;i<p.a;i++) {
         const unsigned* s=stream+12*i;

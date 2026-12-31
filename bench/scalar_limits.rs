@@ -91,6 +91,39 @@ fn check_records(uuid: &str) {
 
 pub fn check(uuid: &str) {
     check_records(uuid);
+    // Wide checked operations produce full pairs and must be followed by
+    // a control transfer. A branch cannot be used as a binary operation.
+    for (opcode, dst) in [(39, 0), (29, 256), (38, 64), (26, 0)] {
+        let mut request = vec![0xc000_0001, 8, 2, 2, 1, 0];
+        request.extend([opcode, dst, 1, 2, 0, 0, 0, 0, 0, 0, 0, 0]);
+        request.extend([28, 0, 0, 255, 0, 0, 0, 0, 0, 0, 0, 0]);
+        send(uuid, request.into_iter(), 1);
+    }
+    send(
+        uuid,
+        [
+            0xc000_0001,
+            8,
+            1,
+            2,
+            1,
+            0,
+            33,
+            0,
+            1,
+            2,
+            0,
+            0,
+            0,
+            0,
+            0,
+            0,
+            0,
+            0,
+        ]
+        .into_iter(),
+        1,
+    );
     // Bit intrinsics admit only the width flag and unary forms have no second slot.
     for invalid in [
         54 | 512,

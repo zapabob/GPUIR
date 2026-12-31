@@ -253,7 +253,7 @@ fn wide_division(body: &Body<'_>) -> Option<Vec<u32>> {
 }
 
 // Rust on the pinned Win64 target passes each 128-bit integer in two GPRs.
-pub fn wide_integer(body: &Body<'_>) -> Option<Vec<u32>> {
+pub fn wide_integer<'tcx>(tcx: TyCtxt<'tcx>, body: &Body<'tcx>) -> Option<Vec<u32>> {
     let t = body.return_ty();
     if !(1..=63).contains(&body.arg_count)
         || !body.local_decls.iter().any(|d| wide_type(d.ty) == Some(0))
@@ -261,16 +261,16 @@ pub fn wide_integer(body: &Body<'_>) -> Option<Vec<u32>> {
         return None;
     }
     if body.arg_count > 2 || wide_type(t)? != 0 || body.local_decls[Local::from_usize(1)].ty != t {
-        return wide_sequence(body);
+        return wide_sequence(tcx, body);
     }
     if body.basic_blocks.len() != 1 {
-        return wide_division(body).or_else(|| wide_sequence(body));
+        return wide_division(body).or_else(|| wide_sequence(tcx, body));
     }
     let bb = &body.basic_blocks[START_BLOCK];
     if !matches!(bb.terminator.kind, TerminatorKind::Return) {
         return None;
     }
-    wide_leaf(body, bb).or_else(|| wide_sequence(body))
+    wide_leaf(body, bb).or_else(|| wide_sequence(tcx, body))
 }
 
 fn wide_op(op: BinOp, signed: bool) -> Option<u32> {
@@ -328,15 +328,49 @@ fn wide_source(x: &Operand<'_>) -> Option<(u32, u128)> {
 
 // Keep MIR locals virtual. The CUDA thread computes live ranges and allocates
 // pairs of machine words after the whole expression is available.
-fn wide_sequence(body: &Body<'_>) -> Option<Vec<u32>> {
+fn wide_sequence<'tcx>(tcx: TyCtxt<'tcx>, body: &Body<'tcx>) -> Option<Vec<u32>> {
     if body.local_decls.len() > 64 {
         return None;
     }
-    let types = body
-        .local_decls
-        .iter()
-        .map(|d| wide_type(d.ty))
-        .collect::<Option<Vec<_>>>()?;
+    let mut types = Vec::new();
+    let mut flags = [None; 64];
+    let mut next = body.local_decls.len();
+    for (i, d) in body.local_decls.iter().enumerate() {
+        if i > body.arg_count && d.ty.is_unit() {
+            types.push(1);
+        } else if i > body.arg_count
+            && matches!(d.ty.kind(),ty::Tuple(f) if f.len()==2 && wide_type(f[0])==Some(0) && f[1].is_bool())
+        {
+            if next >= 64 {
+                return None;
+            }
+            flags[i] = Some(next as u32);
+            next += 1;
+            types.push(0);
+        } else {
+            types.push(wide_type(d.ty)?);
+        }
+    }
+    // Checked MIR pairs share the value slot with their first field.
+    // The flag has its own live interval and can outlive the value.
+    let source = |x: &Operand<'tcx>| {
+        if let Operand::Copy(p) | Operand::Move(p) = x {
+            if let Some(flag) = flags[p.local.index()] {
+                let [ProjectionElem::Field(f, _)] = p.projection[..] else {
+                    return None;
+                };
+                return Some((
+                    if f.index() == 0 {
+                        p.local.index() as u32
+                    } else {
+                        flag
+                    },
+                    0u128,
+                ));
+            }
+        }
+        wide_source(x)
+    };
     // Keep the compact one- and two-argument format. Larger signatures
     // carry one validated type per argument following the instruction stream.
     let abi = if body.arg_count > 2 {
@@ -360,6 +394,32 @@ fn wide_sequence(body: &Body<'_>) -> Option<Vec<u32>> {
                 _ => return None,
             };
             let dst = slot(a.0)? | (types[a.0.local.index()] << 8);
+            if let Some(flag) = flags[a.0.local.index()] {
+                let Rvalue::BinaryOp(op, args) = &a.1 else {
+                    return None;
+                };
+                let lhs = args.0.ty(&body.local_decls, tcx);
+                if wide_type(lhs)? != 0 || plan[1] as usize + 2 > MAX_OPS {
+                    return None;
+                }
+                let signed = u32::from(matches!(lhs.kind(), ty::Int(_)));
+                let (check, arith) = match op {
+                    BinOp::AddWithOverflow => (35 + 2 * signed, 1),
+                    BinOp::SubWithOverflow => (36 + 2 * signed, 2),
+                    BinOp::MulWithOverflow => (33 + signed, 6),
+                    _ => return None,
+                };
+                let (l, x) = source(&args.0)?;
+                let (r, y) = source(&args.1)?;
+                for (code, out) in [(check, flag), (arith, dst)] {
+                    plan.extend([code, out, l, r]);
+                    for value in [x, y] {
+                        plan.extend((0..4).map(|j| (value >> (32 * j)) as u32));
+                    }
+                    plan[1] += 1;
+                }
+                continue;
+            }
             let signed = matches!(body.local_decls[a.0.local].ty.kind(), ty::Int(_));
             let (op, (left, x), (right, y)) = match &a.1 {
                 Rvalue::BinaryOp(op, args) => (
@@ -405,7 +465,7 @@ fn wide_sequence(body: &Body<'_>) -> Option<Vec<u32>> {
                 ),
                 Rvalue::UnaryOp(UnOp::Not, v) => (
                     5,
-                    wide_source(v)?,
+                    source(v)?,
                     (
                         255,
                         if body.local_decls[a.0.local].ty.is_bool() {
@@ -417,7 +477,7 @@ fn wide_sequence(body: &Body<'_>) -> Option<Vec<u32>> {
                 ),
                 Rvalue::UnaryOp(UnOp::Neg, v) => (2, (255, 0), wide_source(v)?),
                 Rvalue::Use(v, _) | Rvalue::Cast(CastKind::IntToInt, v, _) => {
-                    (1, wide_source(v)?, (255, 0))
+                    (1, source(v)?, (255, 0))
                 }
                 _ => return None,
             };
@@ -440,15 +500,52 @@ fn wide_sequence(body: &Body<'_>) -> Option<Vec<u32>> {
                 plan.extend([26, 0, 255, 255, 0, 0, 0, 0, 0, 0, 0, 0]);
                 plan[1] += 1;
             }
+            TerminatorKind::Call {
+                func: Operand::Constant(f),
+                args,
+                destination,
+                target: Some(to),
+                unwind: UnwindAction::Unreachable,
+                ..
+            } => {
+                let ty::FnDef(did, _) = f.const_.ty().kind() else {
+                    return None;
+                };
+                tcx.intrinsic(did)?;
+                let t = destination.ty(&body.local_decls, tcx).ty;
+                if !(tcx.item_name(did).as_str() == "cold_path" && args.is_empty() && t.is_unit()) {
+                    if args.len() != 2
+                        || wide_type(t)? != 0
+                        || args.iter().any(|a| a.node.ty(&body.local_decls, tcx) != t)
+                    {
+                        return None;
+                    }
+                    let code = match integer_intrinsic(tcx, did)? {
+                        61 => 29,
+                        62 => 30,
+                        _ => return None,
+                    } + 2 * u32::from(matches!(t.kind(), ty::Int(_)));
+                    let (l, x) = source(&args[0].node)?;
+                    let (r, y) = source(&args[1].node)?;
+                    plan.extend([code, slot(*destination)?, l, r]);
+                    for value in [x, y] {
+                        plan.extend((0..4).map(|j| (value >> (32 * j)) as u32));
+                    }
+                    plan[1] += 1;
+                }
+                edges.push((plan.len() + 4, *to));
+                plan.extend([26, 0, 255, 255, 0, 0, 0, 0, 0, 0, 0, 0]);
+                plan[1] += 1;
+            }
             TerminatorKind::SwitchInt { discr, targets } => {
-                let source = operand(discr)?.0;
+                let source = source(discr)?.0;
                 if source >= 64 {
                     return None;
                 }
                 // A miss tries the next case. The last miss jumps to otherwise.
                 let first = plan[1];
                 for (value, target) in targets.iter() {
-                    let value = extend_literal(value, types[source as usize]);
+                    let value = extend_literal(value, wide_type(discr.ty(&body.local_decls, tcx))?);
                     if plan[1] as usize >= MAX_OPS {
                         return None;
                     }
@@ -473,11 +570,15 @@ fn wide_sequence(body: &Body<'_>) -> Option<Vec<u32>> {
                 let kind = match &**msg {
                     AssertKind::DivisionByZero(_) => 26,
                     AssertKind::RemainderByZero(_) => 27,
+                    AssertKind::Overflow(BinOp::Add, ..) => 40,
+                    AssertKind::Overflow(BinOp::Sub, ..) => 41,
+                    AssertKind::Overflow(BinOp::Mul, ..) => 42,
+                    AssertKind::OverflowNeg(..) => 45,
                     AssertKind::Overflow(BinOp::Div, ..) => 43,
                     AssertKind::Overflow(BinOp::Rem, ..) => 44,
                     _ => return None,
                 };
-                let flag = operand(cond)?.0;
+                let flag = source(cond)?.0;
                 checks += 1;
                 if flag >= 64 || checks > MAX_SITES || plan[1] as usize + 2 > MAX_OPS {
                     return None;

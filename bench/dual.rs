@@ -34,6 +34,7 @@ fn check(dir: &Path, uuid: &str, name: &str, arch: &str) -> Result<()> {
         ("narrow", "narrow", 70),
         ("saturating", "saturating", 40),
         ("wide", "wide", 48),
+        ("wide_checked", "wide_checked", 17),
         ("wide_flow", "wide_flow", 2),
         ("literals", "literals", 15),
         ("owned", "owned", 24),
@@ -85,11 +86,16 @@ fn check(dir: &Path, uuid: &str, name: &str, arch: &str) -> Result<()> {
             .arg(format!("-Zcodegen-backend={}", plugin.display()))
             .arg("--crate-type=rlib")
             .arg(panic)
-            .arg(if matches!(case, "checked" | "integer_checks" | "narrow") {
-                "-Coverflow-checks=yes"
-            } else {
-                "-Coverflow-checks=no"
-            })
+            .arg(
+                if matches!(
+                    case,
+                    "checked" | "integer_checks" | "narrow" | "wide_checked"
+                ) {
+                    "-Coverflow-checks=yes"
+                } else {
+                    "-Coverflow-checks=no"
+                },
+            )
             .arg(if count == 0 {
                 format!("tests/native/{case}.rs")
             } else {
@@ -170,6 +176,7 @@ fn check(dir: &Path, uuid: &str, name: &str, arch: &str) -> Result<()> {
             "scalars" => 1,
             "conversions" => 9,
             "wide" => 30,
+            "wide_checked" => 17,
             "wide_flow" => 1,
             _ => 0,
         };
@@ -274,6 +281,7 @@ fn check(dir: &Path, uuid: &str, name: &str, arch: &str) -> Result<()> {
             "drop_refs"=>"65536 two-reference drops, 65536 mixed-width drops and two cleanup paths passed",
             "drop_calls"=>"65536 nested destructor calls, two vector paths and eight stack paths passed",
             "wide_flow"=>"65536 wide switch and loop cases passed",
+            "wide_checked"=>"65860 wide pairs per type and 1949 checked cases passed",
             "spills"=>"65536 spill cases and four unwinds passed",
             "arms"=>"65536 enum moves and 41-way matches passed",
             "futures"=>"65536 async inputs, two suspensions, wake counts, cancellation and panic cleanup passed",

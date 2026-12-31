@@ -374,7 +374,7 @@ pub fn unit(tcx: TyCtxt<'_>) -> Result<crate::bridge::Unit, String> {
                     .iter()
                     .all(|a| matches!(a.mode, PassMode::Direct(_)))
             {
-                if let Some(plan) = crate::scalar::wide_integer(body) {
+                if let Some(plan) = crate::scalar::wide_integer(tcx, body) {
                     programs.push((name, plan));
                     continue;
                 }

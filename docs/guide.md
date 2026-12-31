@@ -33,6 +33,10 @@ For signed and unsigned 8-, 16-, 32- and 64-bit integers, including Win64 `usize
 
 The [saturating examples](../examples/saturating.rs) include chained operations. The [tests](../tests/native/saturating.rs) compare all byte pairs and a sample of wider pairs with Rust's integer methods, plus 100 boundary pairs per type.
 
+For `u128` and `i128`, the wide instruction stream propagates the carry or borrow into the high word before testing overflow. The multiplication check works on absolute values and tests the cross product and the carry from the low product. A magnitude of 2¹²⁷ fits in a signed result only when the result is negative.
+
+The [wide checked library](../examples/wide_checked.rs) exercises saturation, chained operations, multiplication flags and ordinary arithmetic with overflow checks enabled. Its [caller](../tests/native/wide_checked.rs) compares values with Rust's integer methods and verifies that overflowing operations unwind into the caller.
+
 ## Rust results and error handling
 
 The back end accepts `Option<T>` and `Result<T, E>` arguments and return values with 32-bit and 64-bit integer payloads. For `Result<u64, i32>` and `Result<u32, i64>`, the pinned compiler passes a pointer. GPUIR uses rustc’s field offsets and reads only the active variant. Equal-width payloads use a register pair or the corresponding stack slots.
@@ -167,6 +171,7 @@ Export requires a single concrete coroutine with one to three owned `u32` inputs
 | [Integer bit operations](../tests/native/bits.rs) | Rotations, byte and bit reversal, zero counts, population count and loop-carried values |
 | [Narrow arithmetic](../tests/native/narrow.rs) | Signed and unsigned overflow flags, wrapping operations, shifts, comparisons and arithmetic panics |
 | [Saturating arithmetic](../tests/native/saturating.rs) | Addition, subtraction, multiplication and chained saturation across ten integer types |
+| [128-bit overflow](../tests/native/wide_checked.rs) | Signed and unsigned saturation, product flags, carry propagation and arithmetic panics |
 | [Aggregates](../tests/native/aggregates.rs) | Generic records, nested tuples, fixed arrays, explicit enum tags and selected two-variant layouts that use a spare field value |
 | [Strings and slices](../tests/native/literals.rs) | Literal and borrowed references, optional values, UTF-8 byte lengths and mutable slice returns |
 | [Ownership](../tests/native/owned.rs) | Existing string and vector buffers, replacement through a mutable reference, nested owners and caller-side destruction |
