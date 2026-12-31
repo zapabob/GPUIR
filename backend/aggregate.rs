@@ -1076,7 +1076,6 @@ fn push_layout<'t>(
         || ty::print::with_no_trimmed_paths!(tcx.def_path_str(allocator.did()))
             != "alloc::alloc::Global"
         || elem != input
-        || elem.needs_drop(tcx, ty::TypingEnv::fully_monomorphized())
     {
         return None;
     }
@@ -1251,6 +1250,106 @@ impl Stream {
     }
 }
 pub fn lower<'t>(tcx: TyCtxt<'t>, b: &Body<'t>, modes: &[&PassMode]) -> Option<Vec<u32>> {
+    lower_inner(tcx, b, modes, None)
+}
+
+// The Win64 termination handler receives the address of a saved argument
+// pointer. Only protect the growth call, before the vector owns the value.
+pub fn guarded_push<'t>(
+    tcx: TyCtxt<'t>,
+    b: &Body<'t>,
+    modes: &[&PassMode],
+    handler: u32,
+) -> Option<(Vec<u32>, Vec<u32>)> {
+    if !matches!(
+        modes,
+        [
+            PassMode::Ignore,
+            PassMode::Direct(_),
+            PassMode::Indirect { .. }
+        ]
+    ) || b.arg_count != 2
+        || !b.local_decls[RETURN_PLACE].ty.is_unit()
+    {
+        return None;
+    }
+    let first = &b.basic_blocks[START_BLOCK];
+    let TerminatorKind::Call { args, unwind, .. } = &first.terminator.kind else {
+        return None;
+    };
+    if args.len() != 2
+        || args[0].node.place()?.as_local()?.index() != 1
+        || first.statements.iter().any(|s| {
+            !matches!(
+                s.kind,
+                StatementKind::StorageLive(_) | StatementKind::StorageDead(_)
+            )
+        })
+        || b.basic_blocks
+            .iter()
+            .any(|bb| bb.terminator.successors().any(|t| t == START_BLOCK))
+    {
+        return None;
+    }
+    let env = ty::TypingEnv::fully_monomorphized();
+    let arg = Local::from_usize(2);
+    match unwind {
+        UnwindAction::Continue if matches!(&args[1].node,Operand::Move(p) if p.as_local()==Some(arg)) =>
+            {}
+        UnwindAction::Cleanup(edge)
+            if !args[1].node.ty(&b.local_decls, tcx).needs_drop(tcx, env) =>
+        {
+            let drop = &b.basic_blocks[*edge];
+            let TerminatorKind::Drop { place, target, .. } = &drop.terminator.kind else {
+                return None;
+            };
+            let resume = &b.basic_blocks[*target];
+            if !drop.statements.is_empty()
+                || place.as_local() != Some(arg)
+                || !resume.statements.is_empty()
+                || !matches!(resume.terminator.kind, TerminatorKind::UnwindResume)
+            {
+                return None;
+            }
+        }
+        _ => return None,
+    }
+    let owner = b.local_decls[arg].ty;
+    let layout = tcx.layout_of(env.as_query_input(owner)).ok()?;
+    if layout.size.bytes() != 24 || !owner.needs_drop(tcx, env) {
+        return None;
+    }
+    let mut node = Node::layout(&LayoutCx::new(tcx, env), layout, 0, &mut 256)?;
+    let mut cleanup = Stream(vec![6, 0, 1, 2, 0]);
+    cleanup.emit(0, 0, ZERO, ZERO);
+    cleanup.emit(47, 5, (1, 0), ZERO);
+    let mut slots = 6..64;
+    let mut fresh = || slots.next();
+    node.leaves(&mut |w| {
+        if w.width != 32 {
+            return None;
+        }
+        w.slot = fresh()?;
+        cleanup.emit(47, w.slot, (5, 0), (255, w.offset.into()));
+        Some(())
+    })?;
+    // Prove the entire drop tree is supported before permitting an opaque move.
+    release(tcx, owner, &node, &mut cleanup, &mut fresh, 1)?;
+    cleanup.emit(0, 1, ZERO, ZERO);
+    cleanup.emit(22, 0, ZERO, ZERO);
+    if cleanup.0.len() > 5 + MAX_OPS * 8 {
+        return None;
+    }
+    cleanup.0[1] = ((cleanup.0.len() - 5) / 8) as u32;
+    Some((lower_inner(tcx, b, modes, Some(handler))?, cleanup.0))
+}
+
+fn lower_inner<'t>(
+    tcx: TyCtxt<'t>,
+    b: &Body<'t>,
+    modes: &[&PassMode],
+    guard: Option<u32>,
+) -> Option<Vec<u32>> {
     if modes.len() != b.arg_count + 1
         || b.basic_blocks.len() > MAX_LABELS
         || b.local_decls.len() > 64
@@ -1580,9 +1679,11 @@ pub fn lower<'t>(tcx: TyCtxt<'t>, b: &Body<'t>, modes: &[&PassMode]) -> Option<V
                 args,
                 destination,
                 target: Some(target),
-                unwind: UnwindAction::Continue,
+                unwind,
                 ..
-            } if args.len() == 2 => {
+            } if args.len() == 2
+                && (matches!(unwind, UnwindAction::Continue) || guard.is_some() && id == 0) =>
+            {
                 let receiver = args[0].node.place()?.as_local()?;
                 let owner = vars.get(receiver.index())?;
                 if !owner.borrowed {
@@ -1596,11 +1697,34 @@ pub fn lower<'t>(tcx: TyCtxt<'t>, b: &Body<'t>, modes: &[&PassMode]) -> Option<V
                     args[1].node.ty(&b.local_decls, tcx),
                 )?;
                 let dst = place(&vars, *destination)?.scalar()?;
-                let append = Append::read(&vars, &args[1].node, size, dst)?;
+                let protected = guard.is_some() && id == 0;
+                let append = if args[1].node.ty(&b.local_decls, tcx).needs_drop(tcx, env) {
+                    if !protected || size != 24 {
+                        return None;
+                    }
+                    let mut fields = Vec::new();
+                    vars[2].clone().leaves(&mut |w| {
+                        fields.push((w.offset.into(), 8, (w.slot, 0)));
+                        Some(())
+                    })?;
+                    Append {
+                        fields,
+                        result: dst,
+                    }
+                } else {
+                    Append::read(&vars, &args[1].node, size, dst)?
+                };
                 if scratch.is_none() {
                     scratch = Some([fresh()?, fresh()?, fresh()?, fresh()?, fresh()?, fresh()?]);
                 }
+                if protected {
+                    out.emit(41, 0, (2, 0), ZERO);
+                    out.emit(44, 0, ZERO, ZERO);
+                }
                 out.grow(size, align, home, Some(append), scratch?)?;
+                if protected {
+                    out.emit(45, 0, ZERO, ZERO);
+                }
                 out.emit(20, target.index() as u32, ZERO, ZERO);
             }
             TerminatorKind::Unreachable => out.emit(50, 0, ZERO, ZERO),
@@ -1648,6 +1772,12 @@ pub fn lower<'t>(tcx: TyCtxt<'t>, b: &Body<'t>, modes: &[&PassMode]) -> Option<V
         if out.0.len() > 5 + MAX_OPS * 8 {
             return None;
         }
+    }
+    if let Some(target) = guard {
+        out.emit(43, 0, ZERO, (255, u64::from(target) << 32));
+    }
+    if out.0.len() > 5 + MAX_OPS * 8 {
+        return None;
     }
     out.0[1] = ((out.0.len() - 5) / 8) as u32;
     Some(out.0)

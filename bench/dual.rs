@@ -36,9 +36,11 @@ fn check(dir: &Path, uuid: &str, name: &str, arch: &str) -> Result<()> {
         ("owned", "owned", 24),
         ("capacity", "capacity", 5),
         ("growth", "growth", 24),
+        ("push_owned", "push_owned", 11),
         ("zero_size", "zero_size", 7),
         ("release_buffers", "release_buffers", 10),
         ("unsupported_owned", "", 0),
+        ("unsupported_push", "", 0),
         ("callbacks", "callbacks", 7),
         ("guards", "guards", 6),
         ("futures", "futures", 8),
@@ -82,13 +84,17 @@ fn check(dir: &Path, uuid: &str, name: &str, arch: &str) -> Result<()> {
             })
             .arg("-o")
             .arg(&lib);
-        if case == "unsupported_owned" {
-            // Isolate choose from the compiler's separate drop glue. This
-            // rejection must come from the MIR with an outstanding Drop.
+        let isolated = match case {
+            "unsupported_owned" => Some("choose"),
+            "unsupported_push" => Some("push_shared"),
+            _ => None,
+        };
+        if let Some(function) = isolated {
+            // Reject the selected body independently of compiler-generated drop glue.
             build
                 .env_remove("GPUIR_GPU_ONLY")
                 .env("GPUIR_SPLIT", "native")
-                .env("GPUIR_FUNCTIONS", "choose");
+                .env("GPUIR_FUNCTIONS", function);
         }
         let result = build.output()?;
         let log = format!(
@@ -99,11 +105,14 @@ fn check(dir: &Path, uuid: &str, name: &str, arch: &str) -> Result<()> {
         fs::write(dir.join(format!("{case}.log")), &log)?;
         if count == 0 {
             if result.status.success()
-                || (case == "unsupported_owned" && !log.contains("GPUIR CUDA selected=choose"))
+                || isolated.is_some_and(|f| !log.contains(&format!("GPUIR CUDA selected={f}")))
                 || !log.contains(
                     if matches!(
                         case,
-                        "unsupported_aggregate" | "unsupported_result" | "unsupported_owned"
+                        "unsupported_aggregate"
+                            | "unsupported_result"
+                            | "unsupported_owned"
+                            | "unsupported_push"
                     ) {
                         "unsupported aggregate ABI or MIR"
                     } else if case == "unsupported_future" {
@@ -126,6 +135,7 @@ fn check(dir: &Path, uuid: &str, name: &str, arch: &str) -> Result<()> {
             "guards" | "guards_abort" => 4,
             "capacity" => 5,
             "growth" => 24,
+            "push_owned" => 11,
             "zero_size" => 5,
             "release_buffers" => 9,
             "callbacks" => count,
@@ -155,6 +165,7 @@ fn check(dir: &Path, uuid: &str, name: &str, arch: &str) -> Result<()> {
             || !log.lines().any(|s| {
                 s.starts_with("GPUIR CUDA coff=")
                     && s.contains(&format!(" frames={frames} scopes="))
+                    && (case != "push_owned" || s.split_whitespace().any(|v| v == "scopes=4"))
             })
             || (case == "wide_flow"
                 && !log.lines().any(|s| {
@@ -213,6 +224,7 @@ fn check(dir: &Path, uuid: &str, name: &str, arch: &str) -> Result<()> {
             "faults"=>"65536 compound error cases passed",
             "literals"=>"65537 static string and optional tuple cases passed",
             "owned"=>"65536 owned buffer transfers and caller drops passed",
+            "push_owned"=>"65536 owned pairs and normal and unwind drops passed",
             "capacity"=>"65536 capacity cases, global allocator and four overflow panics passed",
             "growth"=>"65536 integer pushes, 65536 flow cases, 65536 aggregate pushes, aligned blocks, float bits and failed reallocation passed",
             "zero_size"=>"65536 zero-sized cases, no allocations and three overflow panics passed",

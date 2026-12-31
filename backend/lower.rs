@@ -35,6 +35,7 @@ pub fn unit(tcx: TyCtxt<'_>) -> Result<crate::bridge::Unit, String> {
         return Err("GPU-only mode needs GPUIR_NATIVE and an unsplit rlib".into());
     }
     let mut programs = Vec::new();
+    let mut helpers = Vec::new();
     let mut forwards = Vec::new();
     if split
         && (tcx.sess.opts.incremental.is_some()
@@ -299,6 +300,22 @@ pub fn unit(tcx: TyCtxt<'_>) -> Result<crate::bridge::Unit, String> {
                 let modes = std::iter::once(&abi.ret.mode)
                     .chain(abi.args.iter().map(|a| &a.mode))
                     .collect::<Vec<_>>();
+                let index = (targets.len() + helpers.len())
+                    .try_into()
+                    .map_err(|_| "too many helper symbols")?;
+                if let Some((plan, cleanup)) =
+                    crate::aggregate::guarded_push(tcx, body, &modes, index)
+                {
+                    let helper = format!("{name}_gpuir_release");
+                    if !names.insert(helper.clone()) {
+                        return Err("duplicate release helper".into());
+                    }
+                    helpers.push(helper.clone());
+                    programs.push((helper, cleanup));
+                    programs.push((name, plan));
+                    lowered_buffer_helper = true;
+                    continue;
+                }
                 if let Some(plan) = crate::aggregate::capacity(tcx, body, &modes) {
                     lowered_buffer_helper = true;
                     programs.push((name, plan));
@@ -435,6 +452,7 @@ pub fn unit(tcx: TyCtxt<'_>) -> Result<crate::bridge::Unit, String> {
     if !called.is_subset(&names) {
         return Err("callee missing from compilation unit".into());
     }
+    targets.extend(helpers);
     let mut unit = emit_unit(
         graphs,
         programs,
