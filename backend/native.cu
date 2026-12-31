@@ -268,7 +268,10 @@ int main() {
             unsigned op=s[0]&255;
             if ((s[0]&0xffff)>0x10ff || op>52 || (op==29 && s[6]>8)) return 1;
             // Only the pinned Rust allocation runtime may be called here.
-            if (op==52 && (!i || s[7]>2 || s[6]!=(s[7]?2u:0u))) return 1;
+            if (op==52) {
+                constexpr unsigned arity[]={0,2,2,3}; // shim, alloc, handle_error, dealloc
+                if (!i || s[7]>=4 || s[6]!=arity[s[7]]) return 1;
+            }
             if (op==51) {
                 // A literal owns exactly its following data records. Reject
                 // malformed lengths before the GPU skips over those records.

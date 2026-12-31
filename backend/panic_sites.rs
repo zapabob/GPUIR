@@ -224,6 +224,9 @@ impl Sites {
                         .name
                         .to_string()
                 }
+                3 => {
+                    rustc_symbol_mangling::mangle_internal_symbol(tcx, "__rust_dealloc").to_string()
+                }
                 _ => return Err(Error::other("invalid runtime symbol")),
             };
             let target = self.external(name, first, strings);

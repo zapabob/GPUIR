@@ -37,7 +37,7 @@ This path checks the pinned compiler's 24-byte vector layout and requires a zero
 
 The [capacity examples](../examples/capacity.rs) return a fresh `Vec<T>` from `Vec::with_capacity` with a constant or a `usize` argument. This requires the pinned compiler's two-block construction, non-zero-sized elements and Rust's `Global` allocator. CUDA emits Win64 code that checks the byte count before multiplication, skips allocation for zero capacity and calls the host programme's Rust allocator. An excessive capacity panics. A null allocation invokes Rust's allocation error handler.
 
-The caller remains responsible for growth and destruction. If the function itself must drop a discarded buffer, the [negative test](../tests/native/unsupported_owned.rs) requires the compiler to reject that function.
+The [buffer release examples](../examples/release_buffers.rs) drop a `String` or a `Vec<T>` in the generated function. This requires Rust's `Global` allocator and elements that need no destructor. The code passes the original pointer, allocated byte count and alignment to Rust's deallocator. A zero capacity or a zero-sized element requires no deallocation. The [negative test](../tests/native/unsupported_owned.rs) checks that the compiler rejects an attempt to discard a `Vec<String>` whose elements need individual drops. Growth still takes place in the caller.
 
 ## Limits of direct generation
 
@@ -119,6 +119,7 @@ Export requires a single concrete coroutine with one to three owned `u32` inputs
 | [Aggregates](../tests/native/aggregates.rs) | Generic records, nested tuples, fixed arrays, explicit enum tags and selected two-variant layouts that use a spare field value |
 | [Strings and slices](../tests/native/literals.rs) | Literal and borrowed references, optional values, UTF-8 byte lengths and mutable slice returns |
 | [Ownership](../tests/native/owned.rs) | Existing string and vector buffers, replacement through a mutable reference, nested owners and caller-side destruction |
+| [Buffer release](../tests/native/release_buffers.rs) | Deallocation counts and layouts, conditional ownership transfer and preservation of scalar results |
 | [Capacity](../tests/native/capacity.rs) | Constant and variable capacities, over-aligned elements, allocator calls, forced allocation failure and overflow panics |
 | [Calls](../tests/native/callbacks.rs) | Recursion, function pointers, virtual dispatch and a panic crossing 64 recursive frames |
 | [Destructors](../tests/native/guards.rs) | Up to three live guards, normal return and six unwind paths |

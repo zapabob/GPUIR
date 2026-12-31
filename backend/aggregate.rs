@@ -878,6 +878,75 @@ fn capacity<'t>(tcx: TyCtxt<'t>, b: &Body<'t>, modes: &[&PassMode]) -> Option<Ve
     out.0[1] = ((out.0.len() - 5) / 8) as u32;
     Some(out.0)
 }
+// Only Global buffers whose elements require no drop glue can be released
+// with one non-unwinding call. Capacity, not length, determines the layout.
+fn release<'t>(
+    tcx: TyCtxt<'t>,
+    mut t: ty::Ty<'t>,
+    mut node: &Node,
+    out: &mut Stream,
+    bytes: u32,
+    target: u32,
+) -> Option<()> {
+    let env = ty::TypingEnv::fully_monomorphized();
+    let cx = LayoutCx::new(tcx, env);
+    let ty::Adt(owner, _) = t.kind() else {
+        return None;
+    };
+    if !owner.did().is_local()
+        && ty::print::with_no_trimmed_paths!(tcx.def_path_str(owner.did()))
+            == "alloc::string::String"
+    {
+        t = tcx.layout_of(env.as_query_input(t)).ok()?.field(&cx, 0).ty;
+        node = node.fields.first()?;
+    }
+    let ty::Adt(def, args) = t.kind() else {
+        return None;
+    };
+    if !tcx.is_diagnostic_item(rustc_span::sym::Vec, def.did()) {
+        return None;
+    }
+    let ty::Adt(alloc, _) = args.type_at(1).kind() else {
+        return None;
+    };
+    let elem = args.type_at(0);
+    if alloc.did().krate != def.did().krate
+        || ty::print::with_no_trimmed_paths!(tcx.def_path_str(alloc.did()))
+            != "alloc::alloc::Global"
+        || elem.needs_drop(tcx, env)
+    {
+        return None;
+    }
+    let item = tcx.layout_of(env.as_query_input(elem)).ok()?;
+    let buf = node.fields.first()?;
+    let [cap, ptr] = buf.fields.as_slice() else {
+        return None;
+    };
+    let inner = tcx
+        .layout_of(env.as_query_input(t))
+        .ok()?
+        .field(&cx, 0)
+        .field(&cx, 0);
+    if !buf.opaque
+        || inner.size.bytes() != 16
+        || inner.fields.count() != 3
+        || inner.fields.offset(0).bytes() != 8
+        || inner.fields.offset(1).bytes() != 0
+    {
+        return None;
+    }
+    if item.size.bytes() != 0 {
+        out.emit(277, target, (cap.slot, 0), ZERO);
+        out.emit(260, bytes, (cap.slot, 0), (255, item.size.bytes()));
+        out.emit(39, 0, (ptr.slot, 0), ZERO);
+        out.emit(39, 0, (bytes, 0), (255, 1));
+        out.emit(39, 0, (255, item.align.bytes()), (255, 2));
+        // The result slot may already contain a scalar chosen before Drop.
+        out.emit(52, bytes, ZERO, (255, (3 << 32) | 3));
+    }
+    out.emit(20, target, ZERO, ZERO);
+    Some(())
+}
 pub fn lower<'t>(tcx: TyCtxt<'t>, b: &Body<'t>, modes: &[&PassMode]) -> Option<Vec<u32>> {
     if let Some(plan) = capacity(tcx, b, modes) {
         return Some(plan);
@@ -904,6 +973,10 @@ pub fn lower<'t>(tcx: TyCtxt<'t>, b: &Body<'t>, modes: &[&PassMode]) -> Option<V
     let mut budget = 256;
     let mut constants = constant_tuples(tcx, b);
     for (i, decl) in b.local_decls.iter().enumerate() {
+        if i == 0 && matches!(modes[0], PassMode::Ignore) && decl.ty.is_unit() {
+            vars.push(Node::default());
+            continue;
+        }
         if let Some(values) = constants[i].take() {
             vars.push(Node {
                 constants: Some(values),
@@ -1029,6 +1102,12 @@ pub fn lower<'t>(tcx: TyCtxt<'t>, b: &Body<'t>, modes: &[&PassMode]) -> Option<V
     out.0[2] |= argc;
     for (id, bb) in b.basic_blocks.iter().enumerate() {
         out.emit(0, id as u32, ZERO, ZERO);
+        // Normal edges cannot enter cleanup blocks. The only supported
+        // destructor here delegates to the non-unwinding Global deallocator.
+        if bb.is_cleanup {
+            out.emit(50, 0, ZERO, ZERO);
+            continue;
+        }
         for stmt in &bb.statements {
             let a = match &stmt.kind {
                 StatementKind::SetDiscriminant {
@@ -1051,6 +1130,12 @@ pub fn lower<'t>(tcx: TyCtxt<'t>, b: &Body<'t>, modes: &[&PassMode]) -> Option<V
                 | StatementKind::Nop => continue,
                 _ => return None,
             };
+            if a.0.as_local() == Some(RETURN_PLACE)
+                && b.return_ty().is_unit()
+                && matches!(a.1, Rvalue::Use(Operand::Constant(_), ..))
+            {
+                continue;
+            }
             let dst = place(&vars, a.0)?;
             if dst.constants.is_some() {
                 continue;
@@ -1151,7 +1236,20 @@ pub fn lower<'t>(tcx: TyCtxt<'t>, b: &Body<'t>, modes: &[&PassMode]) -> Option<V
         }
         match &bb.terminator.kind {
             TerminatorKind::Unreachable => out.emit(50, 0, ZERO, ZERO),
+            TerminatorKind::Drop {
+                place: p, target, ..
+            } => {
+                release(
+                    tcx,
+                    p.ty(&b.local_decls, tcx).ty,
+                    place(&vars, *p)?,
+                    &mut out,
+                    fresh()?,
+                    target.index() as u32,
+                )?;
+            }
             TerminatorKind::Return => match modes[0] {
+                PassMode::Ignore if b.return_ty().is_unit() => out.emit(22, 0, ZERO, ZERO),
                 PassMode::Cast { .. } => out.emit(22, 0, (0, 0), ZERO),
                 PassMode::Indirect { .. } => out.emit(22, 0, (1, 0), ZERO),
                 PassMode::Pair(..) => {
