@@ -13,6 +13,20 @@ pub fn required() -> bool {
     std::env::var("GPUIR_GPU_ONLY").as_deref() == Ok("1")
 }
 
+pub(crate) fn bit_intrinsic(tcx: TyCtxt<'_>, did: rustc_hir::def_id::DefId) -> Option<u32> {
+    tcx.intrinsic(did)?;
+    Some(match tcx.item_name(did).as_str() {
+        "rotate_left" => 54,
+        "rotate_right" => 55,
+        "bswap" => 56,
+        "ctlz" => 57,
+        "cttz" => 58,
+        "ctpop" => 59,
+        "bitreverse" => 60,
+        _ => return None,
+    })
+}
+
 pub(crate) fn flags(t: ty::Ty<'_>) -> Option<u32> {
     Some(match t.kind() {
         ty::Bool | ty::Uint(ty::UintTy::U32) => 0,
@@ -1300,6 +1314,39 @@ fn translate<'tcx>(
                 emit(20, target.index() as u32, zero, zero);
             }
             TerminatorKind::Return if body.return_ty().is_unit() => emit(22, 0, zero, zero),
+            TerminatorKind::Call {
+                func: Operand::Constant(f),
+                args,
+                destination,
+                target: Some(to),
+                unwind: UnwindAction::Unreachable,
+                ..
+            } if matches!(f.const_.ty().kind(), ty::FnDef(did, _) if tcx.intrinsic(did).is_some()) =>
+            {
+                let ty::FnDef(did, _) = f.const_.ty().kind() else {
+                    return None;
+                };
+                let code = bit_intrinsic(tcx, did)?;
+                let x = &args.first()?.node;
+                let ty = x.ty(&body.local_decls, tcx);
+                if !ty.is_integral() || flags(ty)? > 0x300 {
+                    return None;
+                }
+                let count = match (code, args.len()) {
+                    (54 | 55, 2) if args[1].node.ty(&body.local_decls, tcx) == tcx.types.u32 => {
+                        value(&args[1].node)?
+                    }
+                    (56..=60, 1) => zero,
+                    _ => return None,
+                };
+                emit(
+                    code | (flags(ty)? & 256),
+                    slot(*destination)?,
+                    value(x)?,
+                    count,
+                );
+                emit(20, to.index() as u32, zero, zero);
+            }
             TerminatorKind::Call {
                 func: Operand::Constant(f),
                 args,

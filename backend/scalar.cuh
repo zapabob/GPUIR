@@ -200,6 +200,38 @@ __device__ void scalar(Plan p,const unsigned* stream,unsigned* offsets,bool spil
                 imm(0);byte(frame?0xe8:0xe9);sites[site_count++]=size;imm(0);
                 continue;
             }
+            if (op>=54 && op<=60) {
+                const unsigned bits=wide?64:32;
+                if (op<=55) {
+                    load_slot(s[3],1,s+6);
+                    if (wide) byte(0x48);
+                    emit(0xd3,op==54?0xc0:0xc8);
+                } else if (op==56) {
+                    if (wide) byte(0x48);
+                    emit(0x0f,0xc8);
+                } else if (op<=58) {
+                    // BSF and BSR leave the destination undefined for zero.
+                    // Select the sentinel before converting a reverse index.
+                    byte(0xb9);imm(op==57?2*bits-1:bits);
+                    if (wide) byte(0x48);
+                    emit(0x0f,op==57?0xbd:0xbc,0xc0,0x0f,0x44,0xc1);
+                    if (op==57) emit(0x83,0xf0,bits-1);
+                } else {
+                    // Use baseline x86-64 even on targets without POPCNT.
+                    emit(0x31,0xd2,0xb9);imm(bits);
+                    const unsigned loop=size;
+                    if (wide) byte(0x48);
+                    emit(0xd1,0xe8);
+                    if (op==59) emit(0x83,0xd2,0);
+                    else {
+                        if (wide) byte(0x48);
+                        emit(0xd1,0xd2);
+                    }
+                    emit(0xff,0xc9,0x75);byte(loop-size-1);
+                    emit(0x48,0x89,0xd0);
+                }
+                store_slot(d,0);continue;
+            }
             if (op==32 || op==33) {
                 load_slot(s[3],1,s+6);
                 if (sign) {if (wide) byte(0x48);byte(0x99);}

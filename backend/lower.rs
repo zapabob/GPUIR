@@ -175,6 +175,13 @@ pub fn unit(tcx: TyCtxt<'_>) -> Result<crate::bridge::Unit, String> {
                 && matches!(data.linkage, rustc_attr_ir::Linkage::Internal)
                 && matches!(tcx.crate_name(did.krate).as_str(), "alloc" | "core")
             {
+                // Direct bit intrinsics become scalar instructions. No call to
+                // the monomorphised fallback body remains in the object.
+                if matches!(tcx.def_kind(did), rustc_hir::def::DefKind::Fn)
+                    && crate::scalar::bit_intrinsic(tcx, did).is_some()
+                {
+                    continue;
+                }
                 let path = ty::print::with_no_trimmed_paths!(tcx.def_path_str(did));
                 if let ty::InstanceKind::Shim(ty::ShimKind::DropGlue(_, Some(t))) = instance.def {
                     // The generated buffer loop consumes the corresponding slice glue.

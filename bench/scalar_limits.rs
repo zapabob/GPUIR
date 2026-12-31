@@ -91,6 +91,13 @@ fn check_records(uuid: &str) {
 
 pub fn check(uuid: &str) {
     check_records(uuid);
+    // Bit intrinsics admit only the width flag and unary forms have no second slot.
+    for invalid in [54 | 512, 55 | 1024, 56 | 65536, 61] {
+        run(uuid, 1, 2, &[op(0, 0), op(invalid, 0)], 1);
+    }
+    let mut unary = op(60, 0);
+    unary[3] = 0;
+    run(uuid, 1, 2, &[op(0, 0), unary], 1);
     // Inline data must end exactly where the address-producing instruction
     // resumes. Truncated records must fail before any code is published.
     let mut text = op(51, 0);

@@ -15,6 +15,12 @@ Run all commands from the repository root. Use the pinned nightly for back-end e
 
 Build the Rust back end and CUDA generator from the same revision. The back end sets bit 31 of the second-phase frame count to send three words per frame (symbol, end offset and flagged scope count). The generator computes two offsets per frame with a parallel prefix scan. It also accepts the earlier five-word format and checks its supplied offsets. Older generators cannot read compact requests.
 
+## Integer bit operations
+
+The scalar path recognises rustc intrinsics for left and right rotation, byte swapping, bit reversal, population count and leading and trailing zero counts on 32- and 64-bit integers. CUDA emits baseline x86-64 instructions. The generated code handles zero explicitly for bit scans and uses a fixed number of shifts for population count and bit reversal. It requires no optional POPCNT, LZCNT or TZCNT instructions.
+
+The [examples](../examples/bits.rs) include a loop that feeds one operation into the next. The [differential tests](../tests/native/bits.rs) compare the generated functions with Rust's integer methods over 65,536 inputs, including zero, single-bit values, their complements and rotation counts beyond the word width.
+
 ## Rust results and error handling
 
 The back end accepts `Option<T>` and `Result<T, E>` arguments and return values with 32-bit and 64-bit integer payloads. For `Result<u64, i32>` and `Result<u32, i64>`, the pinned compiler passes a pointer. GPUIR uses rustc’s field offsets and reads only the active variant. Equal-width payloads use a register pair or the corresponding stack slots.
@@ -146,6 +152,7 @@ Export requires a single concrete coroutine with one to three owned `u32` inputs
 | Area | What the tests cover |
 | --- | --- |
 | [Scalars](../tests/native/scalars.rs) and [loops](../tests/native/backend.rs) | Arithmetic, floating-point comparisons, slice access, empty inputs and updates through mutable references |
+| [Integer bit operations](../tests/native/bits.rs) | Rotations, byte and bit reversal, zero counts, population count and loop-carried values |
 | [Aggregates](../tests/native/aggregates.rs) | Generic records, nested tuples, fixed arrays, explicit enum tags and selected two-variant layouts that use a spare field value |
 | [Strings and slices](../tests/native/literals.rs) | Literal and borrowed references, optional values, UTF-8 byte lengths and mutable slice returns |
 | [Ownership](../tests/native/owned.rs) | Existing string and vector buffers, replacement through a mutable reference, nested owners and caller-side destruction |
