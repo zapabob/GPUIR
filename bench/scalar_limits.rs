@@ -98,6 +98,10 @@ pub fn check(uuid: &str) {
     let mut unary = op(60, 0);
     unary[3] = 0;
     run(uuid, 1, 2, &[op(0, 0), unary], 1);
+    // Narrow arithmetic cannot also select a 64-bit or floating operand.
+    for invalid in [2 | 0x900, 9 | 0xc00, 32 | 0x1100, 36 | 0x1800] {
+        run(uuid, 1, 2, &[op(0, 0), op(invalid, 0)], 1);
+    }
     // Inline data must end exactly where the address-producing instruction
     // resumes. Truncated records must fail before any code is published.
     let mut text = op(51, 0);

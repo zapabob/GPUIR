@@ -267,7 +267,12 @@ int main() {
         for (unsigned i=0;i<p.a;i++) {
             const unsigned* s=words.data()+p.op+i*8;
             unsigned op=s[0]&255;
-            if ((s[0]&0xffff)>0x10ff || op>60 || (op==29 && s[6]>8)) return 1;
+            if (op>60 || (op==29 && s[6]>8)) return 1;
+            const bool arithmetic=(op>=2 && op<=11) || (op>=13 && op<=18) || (op>=32 && op<=36);
+            if (arithmetic && (s[0]&0x1800)) {
+                const unsigned width=s[0]&~0x2ffu;
+                if (width!=0x800 && width!=0x1000) return 1;
+            } else if ((s[0]&0xffff)>0x10ff) return 1;
             if (op==53 && s[1]!=1 && s[1]!=2 && s[1]!=4 && s[1]!=8) return 1;
             // Only the pinned Rust allocation runtime may be called here.
             if (op==52) {

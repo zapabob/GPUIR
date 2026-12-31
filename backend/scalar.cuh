@@ -243,20 +243,31 @@ __device__ void scalar(Plan p,const unsigned* stream,unsigned* offsets,bool spil
                 }
                 store_slot(d,0);continue;
             }
+            const bool narrow=(s[0]&0x1800)!=0;
+            const bool half=(s[0]&0x1000)!=0;
             if (op==32 || op==33) {
                 load_slot(s[3],1,s+6);
+                if (narrow) {
+                    // Widen both operands before DIV so AH never aliases the dividend.
+                    const unsigned ext=(sign?0xbe:0xb6)+half;
+                    emit(0x0f,ext,0xc0,0x0f,ext,0xc9);
+                }
                 if (sign) {if (wide) byte(0x48);byte(0x99);}
                 else emit(0x31,0xd2);
                 if (wide) byte(0x48);
                 emit(0xf7,sign?0xf9:0xf1);
                 if (op==33) emit(0x48,0x89,0xd0);
+                if (narrow) emit(0x0f,half?0xb7:0xb6,0xc0);
                 store_slot(d,0);continue;
             }
             if (op>=34 && op<=36) {
                 load_slot(s[3],1,s+6);
+                // OF and CF must come from the original Rust operand width.
                 if (wide) byte(0x48);
-                if (op==36) emit(0xf7,sign?0xe9:0xe1);
-                else emit(op==34?0x01:0x29,0xc8);
+                if (half) byte(0x66);
+                const unsigned small=narrow && !half;
+                if (op==36) emit(0xf7-small,sign?0xe9:0xe1);
+                else emit((op==34?0x01:0x29)-small,0xc8);
                 emit(0x0f,sign?0x90:0x92,0xc0,0x0f,0xb6,0xc0);
                 store_slot(d,0);continue;
             }
@@ -289,6 +300,10 @@ __device__ void scalar(Plan p,const unsigned* stream,unsigned* offsets,bool spil
             if (op==30) {emit(0x48,0x63,0xc0);store_slot(d,0);continue;}
             if ((op>=2 && op<=9) || (op>=13 && op<=19) || op==21) load_slot(s[3],1,s+6);
             if (s[0]&1024) {floating(op,wide);store_slot(d,0);continue;}
+            if (narrow && (op==8 || op==9)) {
+                emit(0x83,0xe1,half?15:7);
+                emit(0x0f,((op==9 && sign)?0xbe:0xb6)+half,0xc0);
+            }
             if (wide && op!=1) byte(0x48);
             switch(op) {
             case 1: if (!wide) emit(0x89,0xc0);break;
@@ -307,9 +322,11 @@ __device__ void scalar(Plan p,const unsigned* stream,unsigned* offsets,bool spil
             default: {
                 unsigned cc=op==13?4:op==14?5:op==15?(sign?12:2):op==16?(sign?14:6):
                             op==17?(sign?15:7):(sign?13:3);
-                emit(0x39,0xc8,0x0f,0x90+cc,0xc0,0x0f,0xb6,0xc0);
+                if (half) byte(0x66);
+                emit(narrow && !half?0x38:0x39,0xc8,0x0f,0x90+cc,0xc0,0x0f,0xb6,0xc0);
             }
             }
+            if (narrow && op>=2 && op<=11) emit(0x0f,half?0xb7:0xb6,0xc0);
             store_slot(d,0);
         }
         // A final backwards jump may be the last instruction in layout order.

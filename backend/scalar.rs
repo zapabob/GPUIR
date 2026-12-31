@@ -806,7 +806,7 @@ fn translate<'tcx>(
             continue;
         }
         if i > body.arg_count
-            && matches!(decl.ty.kind(),ty::Tuple(f) if f.len()==2 && f[0].is_integral() && flags(f[0]).is_some() && f[1].is_bool())
+            && matches!(decl.ty.kind(),ty::Tuple(f) if f.len()==2 && f[0].is_integral() && scalar_mode(f[0]).is_some() && f[1].is_bool())
         {
             if locals >= 59 {
                 return None;
@@ -1240,9 +1240,6 @@ fn translate<'tcx>(
                     );
                 }
                 Rvalue::UnaryOp(op, x) => {
-                    if mode(x)? >= 0x800 {
-                        return None;
-                    }
                     let code = match op {
                         UnOp::Neg => 11,
                         UnOp::Not if x.ty(&body.local_decls, tcx).is_bool() => 12,
@@ -1252,8 +1249,12 @@ fn translate<'tcx>(
                     emit(code | mode(x)?, d, value(x)?, zero);
                 }
                 Rvalue::BinaryOp(op, args) => {
-                    if mode(&args.0)? >= 0x800 {
-                        return None;
+                    let mut m = mode(&args.0)?;
+                    // Slots hold zero-extended bits. Only operations which
+                    // interpret the sign need the signed instruction flag.
+                    if m >= 0x800 && matches!(args.0.ty(&body.local_decls, tcx).kind(), ty::Int(_))
+                    {
+                        m |= 0x200;
                     }
                     if matches!(
                         op,
@@ -1265,14 +1266,13 @@ fn translate<'tcx>(
                             BinOp::SubWithOverflow => 3,
                             _ => 4,
                         };
-                        let m = mode(&args.0)?;
                         let (a, b) = (value(&args.0)?, value(&args.1)?);
                         emit((operation + 32) | m, flag, a, b);
                         emit(operation | m, d, a, b);
                         continue;
                     }
-                    let code = binary(*op, mode(&args.0)?)?;
-                    emit(code | mode(&args.0)?, d, value(&args.0)?, value(&args.1)?);
+                    let code = binary(*op, m)?;
+                    emit(code | m, d, value(&args.0)?, value(&args.1)?);
                 }
                 _ => return None,
             }

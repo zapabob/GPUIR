@@ -31,6 +31,7 @@ fn check(dir: &Path, uuid: &str, name: &str, arch: &str) -> Result<()> {
         ("features_abort", "features", 12),
         ("checked", "checked", 3),
         ("integer_checks", "integer_checks", 8),
+        ("narrow", "narrow", 70),
         ("wide", "wide", 48),
         ("wide_flow", "wide_flow", 2),
         ("literals", "literals", 15),
@@ -83,7 +84,7 @@ fn check(dir: &Path, uuid: &str, name: &str, arch: &str) -> Result<()> {
             .arg(format!("-Zcodegen-backend={}", plugin.display()))
             .arg("--crate-type=rlib")
             .arg(panic)
-            .arg(if matches!(case, "checked" | "integer_checks") {
+            .arg(if matches!(case, "checked" | "integer_checks" | "narrow") {
                 "-Coverflow-checks=yes"
             } else {
                 "-Coverflow-checks=no"
@@ -280,6 +281,7 @@ fn check(dir: &Path, uuid: &str, name: &str, arch: &str) -> Result<()> {
             "guards_abort"=>"65536 guard cases under abort passed",
             "checked" => "147 arithmetic",
             "integer_checks" => "558 signed",
+            "narrow" => "65536 inputs per narrow type and 2730 checked cases passed",
             "conversions" => "65536 conversion cases and one caught conversion panic passed",
             _ => "65536",
         };

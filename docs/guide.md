@@ -21,6 +21,12 @@ The scalar path recognises rustc intrinsics for left and right rotation, byte sw
 
 The [examples](../examples/bits.rs) include a loop that feeds one operation into the next. The [differential tests](../tests/native/bits.rs) cover every signed and unsigned byte and 16-bit value, including widening after reversal and truncation before rotation. For 32- and 64-bit integers they compare 65,536 inputs with Rust's integer methods, including zero, single-bit values, their complements and rotation counts beyond the word width.
 
+## Narrow integer arithmetic
+
+For `u8`, `i8`, `u16` and `i16`, CUDA generates byte or word instructions to test overflow on addition, subtraction and multiplication. It widens operands before division and remainder, preserving the original sign. Rust's MIR checks for a zero divisor and signed division overflow before the generated division runs. Shift counts wrap at the operand width when overflow checks are off.
+
+The [narrow arithmetic library](../examples/narrow.rs) is built with overflow checks enabled in the dual-device suite. Its [caller](../tests/native/narrow.rs) tests every pair of byte values and every 16-bit first operand with a varying second operand. It also compares caught panics and successful arithmetic with Rust's checked operations at the boundaries.
+
 ## Rust results and error handling
 
 The back end accepts `Option<T>` and `Result<T, E>` arguments and return values with 32-bit and 64-bit integer payloads. For `Result<u64, i32>` and `Result<u32, i64>`, the pinned compiler passes a pointer. GPUIR uses rustc’s field offsets and reads only the active variant. Equal-width payloads use a register pair or the corresponding stack slots.
@@ -153,6 +159,7 @@ Export requires a single concrete coroutine with one to three owned `u32` inputs
 | --- | --- |
 | [Scalars](../tests/native/scalars.rs) and [loops](../tests/native/backend.rs) | Arithmetic, floating-point comparisons, slice access, empty inputs and updates through mutable references |
 | [Integer bit operations](../tests/native/bits.rs) | Rotations, byte and bit reversal, zero counts, population count and loop-carried values |
+| [Narrow arithmetic](../tests/native/narrow.rs) | Signed and unsigned overflow flags, wrapping operations, shifts, comparisons and arithmetic panics |
 | [Aggregates](../tests/native/aggregates.rs) | Generic records, nested tuples, fixed arrays, explicit enum tags and selected two-variant layouts that use a spare field value |
 | [Strings and slices](../tests/native/literals.rs) | Literal and borrowed references, optional values, UTF-8 byte lengths and mutable slice returns |
 | [Ownership](../tests/native/owned.rs) | Existing string and vector buffers, replacement through a mutable reference, nested owners and caller-side destruction |
