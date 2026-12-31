@@ -2,6 +2,46 @@
 extern crate alloc;
 use alloc::vec::Vec;
 
+#[repr(C)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Record {
+    pub tag: u8,
+    pub payload: u64,
+    pub tail: [u16; 3],
+}
+#[repr(align(2048))]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Block(pub u64);
+
+#[inline(never)]
+pub fn triples(v: &mut Vec<[u32; 3]>, x: [u32; 3]) {
+    v.push(x)
+}
+#[inline(never)]
+pub fn point(v: &mut Vec<(u64, u32)>, x: (u64, u32)) {
+    v.push(x)
+}
+#[inline(never)]
+pub fn record(v: &mut Vec<Record>, x: Record) {
+    v.push(x)
+}
+#[inline(never)]
+pub fn block(v: &mut Vec<Block>, x: Block) {
+    v.push(x)
+}
+#[inline(never)]
+pub fn single(v: &mut Vec<f32>, x: f32) {
+    v.push(x)
+}
+#[inline(never)]
+pub fn double(v: &mut Vec<f64>, x: f64) {
+    v.push(x)
+}
+#[inline(never)]
+pub fn packed(v: &mut Vec<[u16; 4]>, x: [u16; 4]) {
+    v.push(x)
+}
+
 #[inline(never)]
 pub fn pair(v: &mut Vec<u64>, x: u64, y: u64) {
     v.push(x);

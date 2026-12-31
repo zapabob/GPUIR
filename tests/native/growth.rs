@@ -37,6 +37,57 @@ fn check<T: Copy + Eq + std::fmt::Debug>(push: fn(&mut Vec<T>, T), value: fn(u64
         }
     }
 }
+fn elements() {
+    check(growth::triples, |x| [x as u32, (x >> 32) as u32, !x as u32]);
+    check(growth::packed, |x| {
+        [
+            x as u16,
+            (x >> 16) as u16,
+            (x >> 32) as u16,
+            (x >> 48) as u16,
+        ]
+    });
+    check(growth::point, |x| (x, !x as u32));
+    check(growth::record, |x| growth::Record {
+        tag: x as u8,
+        payload: x,
+        tail: [0x1234, (x >> 16) as u16, !x as u16],
+    });
+    let mut blocks = Vec::new();
+    let mut reference = Vec::new();
+    for i in 0..65 {
+        growth::block(&mut blocks, growth::Block(i));
+        reference.push(growth::Block(i));
+        assert!(blocks.as_ptr().is_aligned());
+        assert_eq!(blocks.capacity(), reference.capacity());
+        assert_eq!(blocks, reference);
+    }
+    let mut singles = Vec::new();
+    let mut doubles = Vec::new();
+    let special = [
+        0,
+        0x8000000000000000,
+        0x7ff000007f800000,
+        0xfff00000ff800000,
+        0x7ff812347fc05678,
+        0x7ff000017f800001,
+        0x80000000,
+    ];
+    let bits: Vec<u64> = special
+        .into_iter()
+        .chain((0..16384u64).map(|x| x.wrapping_mul(0x9e3779b97f4a7c15)))
+        .collect();
+    for &x in &bits {
+        growth::single(&mut singles, f32::from_bits(x as u32));
+        growth::double(&mut doubles, f64::from_bits(x));
+    }
+    assert_eq!(singles.len(), bits.len());
+    assert_eq!(doubles.len(), bits.len());
+    for (i, x) in bits.into_iter().enumerate() {
+        assert_eq!(singles[i].to_bits(), x as u32);
+        assert_eq!(doubles[i].to_bits(), x);
+    }
+}
 fn flow() {
     for i in 0..65536u64 {
         let mut a = Vec::with_capacity((i % 9) as usize);
@@ -92,5 +143,6 @@ fn main() {
     check(growth::word, |x| x as u32);
     check(growth::wide, |x| x);
     flow();
-    println!("65536 vector pushes, 65536 control flow cases and failed reallocation passed");
+    elements();
+    println!("65536 integer pushes, 65536 flow cases, 65536 aggregate pushes, aligned blocks, float bits and failed reallocation passed");
 }

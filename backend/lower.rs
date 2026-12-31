@@ -258,7 +258,7 @@ pub fn unit(tcx: TyCtxt<'_>) -> Result<crate::bridge::Unit, String> {
                 && abi
                     .args
                     .iter()
-                    .all(|a| matches!(a.mode, PassMode::Direct(_)));
+                    .all(|a| matches!(a.mode, PassMode::Direct(_) | PassMode::Pair(..)));
             if !matches!(sig.abi(), ExternAbi::C { unwind: false } | ExternAbi::Rust)
                 || sig.c_variadic()
                 || !(matches!(abi.ret.mode, PassMode::Direct(_) | PassMode::Pair(..))

@@ -41,9 +41,9 @@ The [buffer release examples](../examples/release_buffers.rs) drop strings and v
 
 This path supports nested buffers ending in elements that need no destructor. The [negative test](../tests/native/unsupported_owned.rs) rejects `Vec<Arc<u64>>`, which requires reference counting. Custom destructors and unwinding through element destruction remain unsupported on this path.
 
-The [growth examples](../examples/growth.rs) append integers to borrowed vectors. The back end lowers each supported `push_mut` call in the MIR control flow. A function can append twice, choose between two vectors or append in a loop and return the final length. Each call reads the current pointer and capacity, so the next iteration sees any reallocation. CUDA emits Win64 code for the write, the growth path and any exported `RawVec::grow_one` helper. The host Rust allocator runs only when the vector is full.
+The [growth examples](../examples/growth.rs) append integers, floating-point values, arrays, tuples and records to borrowed vectors. For an aggregate, the generated stores follow rustc’s field offsets and leave padding untouched. The back end lowers each supported `push_mut` call in the MIR control flow. A function can append twice, choose between two vectors or append in a loop and return the final length. Each call reads the current pointer and capacity, so the next iteration sees any reallocation. CUDA emits Win64 code for the write, the growth path and any exported `RawVec::grow_one` helper. The host Rust allocator runs only when the vector is full.
 
-The [caller](../tests/native/growth.rs) checks contents, capacity, pointer stability and failed reallocation. The receiver must be a direct mutable vector argument using `Global`. Element types and surrounding MIR remain restricted. A call that needs local unwind cleanup is rejected.
+The [caller](../tests/native/growth.rs) checks contents, capacity, pointer stability and failed reallocation. The receiver must be a direct mutable vector argument using `Global`. The tests compare floating-point bit patterns, including NaNs and signed zero, and check capacity growth for 2,048-byte aligned elements. Zero-sized elements, elements with destructors, enum payloads and calls requiring local unwind cleanup remain unsupported on this path.
 
 ## Limits of direct generation
 

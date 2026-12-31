@@ -987,6 +987,50 @@ fn release<'t>(
     out.emit(20, target, ZERO, ZERO);
     Some(())
 }
+struct Append {
+    // Only initialised scalar fields are read. Padding may be uninitialised.
+    fields: Vec<(u64, u32, Value)>,
+    result: u32,
+}
+impl Append {
+    fn collect(&mut self, node: &Node, base: u32, size: u64) -> Option<()> {
+        if node.is_enum() || node.constants.is_some() || node.opaque || node.borrowed {
+            return None;
+        }
+        if node.fields.is_empty() {
+            let offset = u64::from(node.offset.checked_sub(base)?);
+            let width = match node.width {
+                16 => 4,
+                32 => 8,
+                48 => 1,
+                64 => 2,
+                _ => return None,
+            };
+            if offset + u64::from(width) > size {
+                return None;
+            }
+            self.fields.push((offset, width, (node.slot, 0)));
+        } else {
+            for field in &node.fields {
+                self.collect(field, base, size)?;
+            }
+        }
+        Some(())
+    }
+    fn read(vars: &[Node], input: &Operand<'_>, size: u64, result: u32) -> Option<Self> {
+        let mut append = Self {
+            fields: Vec::new(),
+            result,
+        };
+        if let Some(p) = input.place() {
+            let node = place(vars, p)?;
+            append.collect(node, node.offset, size)?;
+        } else if matches!(size, 1 | 2 | 4 | 8) {
+            append.fields.push((0, size as u32, value(vars, input)?));
+        }
+        (!append.fields.is_empty()).then_some(append)
+    }
+}
 fn push_layout<'t>(
     tcx: TyCtxt<'t>,
     func: ty::Ty<'t>,
@@ -1019,7 +1063,7 @@ fn push_layout<'t>(
         || ty::print::with_no_trimmed_paths!(tcx.def_path_str(allocator.did()))
             != "alloc::alloc::Global"
         || elem != input
-        || !(elem.is_integral() || elem.is_bool() || elem.is_char())
+        || elem.needs_drop(tcx, ty::TypingEnv::fully_monomorphized())
     {
         return None;
     }
@@ -1029,7 +1073,7 @@ fn push_layout<'t>(
     let inner = layout.field(&cx, 0).field(&cx, 0);
     let item = tcx.layout_of(env.as_query_input(elem)).ok()?;
     let size = item.size.bytes();
-    if !matches!(size, 1 | 2 | 4 | 8)
+    if size == 0
         || layout.size.bytes() != 24
         || layout.fields.offset(0).bytes() != 0
         || layout.fields.offset(1).bytes() != 16
@@ -1073,7 +1117,7 @@ pub fn grow_one<'t>(tcx: TyCtxt<'t>, instance: ty::Instance<'t>) -> Option<Vec<u
         || l.size.bytes() != 16
         || inner.fields.offset(0).bytes() != 8
         || inner.fields.offset(1).bytes() != 0
-        || !matches!(item.size.bytes(), 1 | 2 | 4 | 8)
+        || item.size.bytes() == 0
     {
         return None;
     }
@@ -1099,7 +1143,7 @@ impl Stream {
         size: u64,
         align: u64,
         home: u32,
-        append: Option<(Value, u32)>,
+        append: Option<Append>,
         scratch: [u32; 6],
     ) -> Option<()> {
         let s = self;
@@ -1114,7 +1158,11 @@ impl Stream {
             s.label()?,
             s.label()?,
         ];
-        let minimum = if size == 1 { 8 } else { 4 };
+        let minimum = match size {
+            1 => 8,
+            2..=1024 => 4,
+            _ => 1,
+        };
 
         for (dst, offset) in [(cap, 0), (ptr, 8)] {
             s.emit(47, dst.0, (home, 0), imm(offset));
@@ -1153,11 +1201,19 @@ impl Stream {
         s.emit(257, 0x80000020 | home, new_cap, ZERO);
         s.emit(257, 0x80000820 | home, ptr, ZERO);
         s.emit(0, write, ZERO, ZERO);
-        if let Some((input, dst)) = append {
+        if let Some(append) = append {
             s.emit(260, tmp.0, len, imm(size));
             s.emit(258, tmp.0, ptr, tmp);
-            s.emit(53, size as u32, tmp, input);
-            s.emit(257, dst, tmp, ZERO);
+            for (offset, width, input) in append.fields {
+                let address = if offset == 0 {
+                    tmp
+                } else {
+                    s.emit(258, bytes.0, tmp, imm(offset));
+                    bytes
+                };
+                s.emit(53, width, address, input);
+            }
+            s.emit(257, append.result, tmp, ZERO);
             s.emit(258, 0x80001020 | home, len, imm(1));
         }
 
@@ -1499,12 +1555,12 @@ pub fn lower<'t>(tcx: TyCtxt<'t>, b: &Body<'t>, modes: &[&PassMode]) -> Option<V
                     b.local_decls[receiver].ty,
                     args[1].node.ty(&b.local_decls, tcx),
                 )?;
-                let input = value(&vars, &args[1].node)?;
                 let dst = place(&vars, *destination)?.scalar()?;
+                let append = Append::read(&vars, &args[1].node, size, dst)?;
                 if scratch.is_none() {
                     scratch = Some([fresh()?, fresh()?, fresh()?, fresh()?, fresh()?, fresh()?]);
                 }
-                out.grow(size, align, home, Some((input, dst)), scratch?)?;
+                out.grow(size, align, home, Some(append), scratch?)?;
                 out.emit(20, target.index() as u32, ZERO, ZERO);
             }
             TerminatorKind::Unreachable => out.emit(50, 0, ZERO, ZERO),
