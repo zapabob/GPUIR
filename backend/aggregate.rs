@@ -733,7 +733,7 @@ impl Stream {
 }
 // Fuse the exact two-block Global allocation and Vec construction. Only
 // discard storage markers; any other observable work requires normal lowering.
-fn capacity<'t>(tcx: TyCtxt<'t>, b: &Body<'t>, modes: &[&PassMode]) -> Option<Vec<u32>> {
+pub(crate) fn capacity<'t>(tcx: TyCtxt<'t>, b: &Body<'t>, modes: &[&PassMode]) -> Option<Vec<u32>> {
     if !matches!(
         modes,
         [PassMode::Indirect { .. }] | [PassMode::Indirect { .. }, PassMode::Direct(_)]
@@ -763,8 +763,7 @@ fn capacity<'t>(tcx: TyCtxt<'t>, b: &Body<'t>, modes: &[&PassMode]) -> Option<Ve
     }
     let size = elem.size.bytes();
     let align = elem.align.bytes();
-    if size == 0
-        || layout.size.bytes() != 24
+    if layout.size.bytes() != 24
         || layout.fields.offset(0).bytes() != 0
         || layout.fields.offset(1).bytes() != 16
     {
@@ -849,6 +848,17 @@ fn capacity<'t>(tcx: TyCtxt<'t>, b: &Body<'t>, modes: &[&PassMode]) -> Option<Ve
     }
     // Win64 indirect result in slot 1. Keep the byte count live across the allocator call.
     let imm = |x| (255, x);
+    if size == 0 {
+        // RawVec holds zero physical capacity even though Vec reports usize::MAX.
+        let mut out = Stream(vec![6, 0, 1 + b.arg_count as u32, 1, 0]);
+        out.emit(0, 0, ZERO, ZERO);
+        for (offset, word) in [(0, 0), (8, align), (16, 0)] {
+            out.emit(257, 0x80000021 | (offset << 8), imm(word), ZERO);
+        }
+        out.emit(22, 0, (1, 0), ZERO);
+        out.0[1] = ((out.0.len() - 5) / 8) as u32;
+        return Some(out.0);
+    }
     let mut out = Stream(vec![6, 0, 1 + b.arg_count as u32, 4, 0]);
     out.emit(0, 0, ZERO, ZERO);
     out.emit(257, 5, capacity, ZERO);
@@ -1022,6 +1032,9 @@ impl Append {
             fields: Vec::new(),
             result,
         };
+        if size == 0 {
+            return Some(append);
+        }
         if let Some(p) = input.place() {
             let node = place(vars, p)?;
             append.collect(node, node.offset, size)?;
@@ -1073,8 +1086,7 @@ fn push_layout<'t>(
     let inner = layout.field(&cx, 0).field(&cx, 0);
     let item = tcx.layout_of(env.as_query_input(elem)).ok()?;
     let size = item.size.bytes();
-    if size == 0
-        || layout.size.bytes() != 24
+    if layout.size.bytes() != 24
         || layout.fields.offset(0).bytes() != 0
         || layout.fields.offset(1).bytes() != 16
         || inner.size.bytes() != 16
@@ -1117,7 +1129,6 @@ pub fn grow_one<'t>(tcx: TyCtxt<'t>, instance: ty::Instance<'t>) -> Option<Vec<u
         || l.size.bytes() != 16
         || inner.fields.offset(0).bytes() != 8
         || inner.fields.offset(1).bytes() != 0
-        || item.size.bytes() == 0
     {
         return None;
     }
@@ -1149,6 +1160,25 @@ impl Stream {
         let s = self;
         let imm = |x| (255, x);
         let [cap, ptr, len, new_cap, bytes, tmp] = scratch.map(|r| (r, 0));
+        if size == 0 {
+            // A zero-sized RawVec cannot grow. A push may still advance the
+            // logical length without touching either the buffer or allocator.
+            if let Some(append) = append {
+                let full = s.label()?;
+                let done = s.label()?;
+                s.emit(47, len.0, (home, 0), imm(16));
+                s.emit(277, full, len, imm(u64::MAX));
+                s.emit(47, append.result, (home, 0), imm(8));
+                s.emit(258, 0x80001020 | home, len, imm(1));
+                s.emit(20, done, ZERO, ZERO);
+                s.emit(0, full, ZERO, ZERO);
+                s.runtime(2, tmp.0, &[ZERO, ZERO]);
+                s.emit(0, done, ZERO, ZERO);
+            } else {
+                s.runtime(2, tmp.0, &[ZERO, ZERO]);
+            }
+            return Some(());
+        }
         let [grow, clamped, valid, allocate, check, write, success] = [
             s.label()?,
             s.label()?,
@@ -1221,9 +1251,6 @@ impl Stream {
     }
 }
 pub fn lower<'t>(tcx: TyCtxt<'t>, b: &Body<'t>, modes: &[&PassMode]) -> Option<Vec<u32>> {
-    if let Some(plan) = capacity(tcx, b, modes) {
-        return Some(plan);
-    }
     if modes.len() != b.arg_count + 1
         || b.basic_blocks.len() > MAX_LABELS
         || b.local_decls.len() > 64
@@ -1247,6 +1274,19 @@ pub fn lower<'t>(tcx: TyCtxt<'t>, b: &Body<'t>, modes: &[&PassMode]) -> Option<V
     let mut constants = constant_tuples(tcx, b);
     for (i, decl) in b.local_decls.iter().enumerate() {
         if i == 0 && matches!(modes[0], PassMode::Ignore) && decl.ty.is_unit() {
+            vars.push(Node::default());
+            continue;
+        }
+        if i > 0
+            && matches!(modes.get(i), Some(PassMode::Ignore))
+            && tcx
+                .layout_of(env.as_query_input(decl.ty))
+                .ok()?
+                .size
+                .bytes()
+                == 0
+            && !decl.ty.needs_drop(tcx, env)
+        {
             vars.push(Node::default());
             continue;
         }

@@ -85,7 +85,7 @@ pub fn unit(tcx: TyCtxt<'_>) -> Result<crate::bridge::Unit, String> {
     let mut names = std::collections::BTreeSet::new();
     let mut called = std::collections::BTreeSet::new();
     let mut allocation_helpers = Vec::new();
-    let mut lowered_drop = false;
+    let mut lowered_buffer_helper = false;
     for cgu in tcx.collect_and_partition_mono_items(()).codegen_units {
         for (item, data) in cgu.items() {
             if split && !crate::split::selected(tcx, *item, &requested) {
@@ -255,10 +255,12 @@ pub fn unit(tcx: TyCtxt<'_>) -> Result<crate::bridge::Unit, String> {
                     .args
                     .iter()
                     .any(|arg| crate::aggregate::buffer_ref(tcx, arg.layout.ty).is_some())
-                && abi
-                    .args
-                    .iter()
-                    .all(|a| matches!(a.mode, PassMode::Direct(_) | PassMode::Pair(..)));
+                && abi.args.iter().all(|a| {
+                    matches!(
+                        a.mode,
+                        PassMode::Direct(_) | PassMode::Pair(..) | PassMode::Ignore
+                    )
+                });
             if !matches!(sig.abi(), ExternAbi::C { unwind: false } | ExternAbi::Rust)
                 || sig.c_variadic()
                 || !(matches!(abi.ret.mode, PassMode::Direct(_) | PassMode::Pair(..))
@@ -266,6 +268,7 @@ pub fn unit(tcx: TyCtxt<'_>) -> Result<crate::bridge::Unit, String> {
                     || unit_push
                     || aggregate)
                 || (!aggregate
+                    && !unit_push
                     && abi
                         .args
                         .iter()
@@ -296,11 +299,17 @@ pub fn unit(tcx: TyCtxt<'_>) -> Result<crate::bridge::Unit, String> {
                 let modes = std::iter::once(&abi.ret.mode)
                     .chain(abi.args.iter().map(|a| &a.mode))
                     .collect::<Vec<_>>();
+                if let Some(plan) = crate::aggregate::capacity(tcx, body, &modes) {
+                    lowered_buffer_helper = true;
+                    programs.push((name, plan));
+                    continue;
+                }
                 let plan = crate::scalar::indirect_results(tcx, body, &targets, &modes)
                     .or_else(|| crate::aggregate::lower(tcx, body, &modes))
                     .ok_or_else(|| format!("{name}: unsupported aggregate ABI or MIR"))?;
-                // Dropping zero-sized elements may consume glue without any runtime call.
-                lowered_drop |= body.basic_blocks.iter().any(|bb| {
+                // Zero-sized buffers can consume allocation or drop helpers
+                // without emitting a runtime call.
+                lowered_buffer_helper |= body.basic_blocks.iter().any(|bb| {
                     !bb.is_cleanup && matches!(bb.terminator.kind, TerminatorKind::Drop { .. })
                 });
                 programs.push((name, plan));
@@ -414,7 +423,7 @@ pub fn unit(tcx: TyCtxt<'_>) -> Result<crate::bridge::Unit, String> {
         return Err("no eligible functions".into());
     }
     if !allocation_helpers.is_empty()
-        && !lowered_drop
+        && !lowered_buffer_helper
         && !programs
             .iter()
             .any(|(_, p)| p[0] == 6 && p[5..].as_chunks::<8>().0.iter().any(|op| op[0] == 52))
