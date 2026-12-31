@@ -21,6 +21,8 @@ The scalar path recognises rustc intrinsics for left and right rotation, byte sw
 
 The [examples](../examples/bits.rs) include a loop that feeds one operation into the next. The [differential tests](../tests/native/bits.rs) cover every signed and unsigned byte and 16-bit value, including widening after reversal and truncation before rotation. For 32- and 64-bit integers they compare 65,536 inputs with Rust's integer methods, including zero, single-bit values, their complements and rotation counts beyond the word width.
 
+For `i128` and `u128`, CUDA selects a pair of 64-bit shifts for each rotation. Bit six of the count determines whether the two halves exchange places. Bit scans inspect the other half when the first is empty and return 128 for zero. The [wide examples](../examples/wide_bits.rs) and [tests](../tests/native/wide_bits.rs) cover both rotation directions, byte swapping, bit reversal, population counts, zero counts and combinations of these operations.
+
 ## Narrow integer arithmetic
 
 For `u8`, `i8`, `u16` and `i16`, CUDA generates byte or word instructions to test overflow on addition, subtraction and multiplication. It widens operands before division and remainder, preserving the original sign. Rust's MIR checks for a zero divisor and signed division overflow before the generated division runs. Shift counts wrap at the operand width when overflow checks are off.
@@ -169,6 +171,7 @@ Export requires a single concrete coroutine with one to three owned `u32` inputs
 | --- | --- |
 | [Scalars](../tests/native/scalars.rs) and [loops](../tests/native/backend.rs) | Arithmetic, floating-point comparisons, slice access, empty inputs and updates through mutable references |
 | [Integer bit operations](../tests/native/bits.rs) | Rotations, byte and bit reversal, zero counts, population count and loop-carried values |
+| [128-bit bit operations](../tests/native/wide_bits.rs) | Rotations across the word boundary, single-bit values and their complements, scans, reversal and chained operations |
 | [Narrow arithmetic](../tests/native/narrow.rs) | Signed and unsigned overflow flags, wrapping operations, shifts, comparisons and arithmetic panics |
 | [Saturating arithmetic](../tests/native/saturating.rs) | Addition, subtraction, multiplication and chained saturation across ten integer types |
 | [128-bit overflow](../tests/native/wide_checked.rs) | Signed and unsigned saturation, product flags, carry propagation and arithmetic panics |

@@ -232,7 +232,8 @@ int main() {
             Live defined=p.b==1 ? 2 : 6;
             unsigned checks=0;
             for (unsigned j=0;j<p.a;++j,s+=12) {
-                if (!s[0] || s[0]==16 || s[0]>38 || (s[1]&255)>=64 || (s[1]>>8)>8) return 1;
+                if (!s[0] || s[0]==16 || s[0]>45 || (s[1]&255)>=64 || (s[1]>>8)>8) return 1;
+                if (s[0]>=41 && s[3]!=255) return 1;
                 const bool control=s[0]>=26 && s[0]<=28;
                 if ((control || s[0]==15 || s[0]>=29) && s[1]>=64) return 1;
                 if (!p.c && (s[0]>=26 || (j+1==p.a && s[1]!=0))) return 1;

@@ -186,6 +186,44 @@ __device__ void wide_checked(unsigned op) {
     else emit(0x73,6,0x48,0x19,0xc0,0x48,0x89,0xc2);
 }
 
+__device__ void wide_bits(unsigned op) {
+    if (op==39 || op==40) {
+        // Bit six swaps halves. SHLD/SHRD mask CL to the remaining six
+        // bits, so counts of zero and multiples of 64 need no special shift.
+        emit(0x48,0x89,0xc8,0x44,0x89,0xc1);
+        emit(0xf6,0xc1,64,0x74,2,0x48,0x92);
+        emit(0x49,0x89,0xc0);
+        const unsigned shift=op==39?0xa5:0xad;
+        emit(0x48,0x0f,shift,0xd0,0x4c,0x0f,shift,0xc2);
+    } else if (op==41) {
+        emit(0x48,0x89,0xd0,0x48,0x89,0xca);
+        emit(0x48,0x0f,0xc8,0x48,0x0f,0xca);
+    } else if (op==42 || op==43) {
+        // Scan the significant half first. A second empty half contributes
+        // another 64, even though x86 leaves the zero-input index undefined.
+        emit(0x48,0x89,0xc8);
+        if (op==42) emit(0x48,0x92);
+        emit(0x45,0x31,0xc0,0x48,0x85,0xc0,0x75,9);
+        emit(0x48,0x89,0xd0,0x41,0xb8);imm(64);
+        byte(0xb9);imm(op==42?127:64);
+        emit(0x48,0x0f,op==42?0xbd:0xbc,0xc0,0x0f,0x44,0xc1);
+        if (op==42) emit(0x83,0xf0,63);
+        emit(0x44,0x01,0xc0,0x31,0xd2);
+    } else {
+        // Consume both halves together without relying on optional POPCNT.
+        emit(0x31,0xc0,0x45,0x31,0xc0,0x41,0xb9);imm(64);
+        const unsigned loop=size;
+        emit(0x48,0xd1,0xe9);
+        if (op==44) emit(0x83,0xd0,0);
+        else emit(0x49,0xd1,0xd0);
+        emit(0x48,0xd1,0xea);
+        if (op==44) emit(0x83,0xd0,0);
+        else emit(0x48,0xd1,0xd0);
+        emit(0x41,0xff,0xc9,0x75);byte(loop-size-1);
+        emit(0x4c,0x89,0xc2);
+    }
+}
+
 __device__ bool wide_sequence(Plan p,const unsigned* stream) {
     bool store[instruction_limit];
     unsigned slots[64];
@@ -243,7 +281,7 @@ __device__ bool wide_sequence(Plan p,const unsigned* stream) {
             wide_panic(true);
             continue;
         }
-        wide_load(true,s[3],s+8,slots);
+        if (s[0]<41) wide_load(true,s[3],s+8,slots);
         if (s[0]==27) {
             emit(0x4c,0x31,0xc1,0x4c,0x31,0xca,0x48,0x09,0xd1);
             emit(0x0f,0x84);fix[i]=size;imm(0);byte(0xe9);imm(0);
@@ -252,7 +290,8 @@ __device__ bool wide_sequence(Plan p,const unsigned* stream) {
         unsigned type=s[1]>>8,dst=s[1]&255;
         if (type && s[0]>=7 && s[0]<=9)
             emit(0x41,0x83,0xe0,(8u<<((type-1)&3))-1);
-        if (s[0]>=29) wide_checked(s[0]);
+        if (s[0]>=39) wide_bits(s[0]);
+        else if (s[0]>=29) wide_checked(s[0]);
         else if (s[0]>=18) wide_compare(s[0]);
         else if (s[0]==14 || s[0]==17) {
             // Equality over both halves, with a canonical zero-extended bool.

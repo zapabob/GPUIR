@@ -35,6 +35,7 @@ fn check(dir: &Path, uuid: &str, name: &str, arch: &str) -> Result<()> {
         ("saturating", "saturating", 40),
         ("wide", "wide", 48),
         ("wide_checked", "wide_checked", 17),
+        ("wide_bits", "wide_bits", 16),
         ("wide_flow", "wide_flow", 2),
         ("literals", "literals", 15),
         ("owned", "owned", 24),
@@ -177,6 +178,7 @@ fn check(dir: &Path, uuid: &str, name: &str, arch: &str) -> Result<()> {
             "conversions" => 9,
             "wide" => 30,
             "wide_checked" => 17,
+            "wide_bits" => 16,
             "wide_flow" => 1,
             _ => 0,
         };
@@ -282,6 +284,7 @@ fn check(dir: &Path, uuid: &str, name: &str, arch: &str) -> Result<()> {
             "drop_calls"=>"65536 nested destructor calls, two vector paths and eight stack paths passed",
             "wide_flow"=>"65536 wide switch and loop cases passed",
             "wide_checked"=>"65860 wide pairs per type and 1949 checked cases passed",
+            "wide_bits"=>"68352 wide bit cases per type passed",
             "spills"=>"65536 spill cases and four unwinds passed",
             "arms"=>"65536 enum moves and 41-way matches passed",
             "futures"=>"65536 async inputs, two suspensions, wake counts, cancellation and panic cleanup passed",

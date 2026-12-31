@@ -514,19 +514,29 @@ fn wide_sequence<'tcx>(tcx: TyCtxt<'tcx>, body: &Body<'tcx>) -> Option<Vec<u32>>
                 tcx.intrinsic(did)?;
                 let t = destination.ty(&body.local_decls, tcx).ty;
                 if !(tcx.item_name(did).as_str() == "cold_path" && args.is_empty() && t.is_unit()) {
-                    if args.len() != 2
-                        || wide_type(t)? != 0
-                        || args.iter().any(|a| a.node.ty(&body.local_decls, tcx) != t)
-                    {
+                    let input = args.first()?.node.ty(&body.local_decls, tcx);
+                    if wide_type(input)? != 0 {
                         return None;
                     }
-                    let code = match integer_intrinsic(tcx, did)? {
-                        61 => 29,
-                        62 => 30,
+                    let intrinsic = integer_intrinsic(tcx, did)?;
+                    // The wide stream maps scalar bit ops 54..=60 to 39..=45.
+                    // Saturation occupies 29..=30, then 31..=32 for signed pairs.
+                    let rhs = || args[1].node.ty(&body.local_decls, tcx);
+                    let code = match (intrinsic, args.len()) {
+                        (61 | 62, 2) if t == input && rhs() == input => {
+                            intrinsic - 32 + 2 * u32::from(matches!(t.kind(), ty::Int(_)))
+                        }
+                        (54 | 55, 2) if t == input && rhs() == tcx.types.u32 => intrinsic - 15,
+                        (56 | 60, 1) if t == input => intrinsic - 15,
+                        (57..=59, 1) if t == tcx.types.u32 => intrinsic - 15,
                         _ => return None,
-                    } + 2 * u32::from(matches!(t.kind(), ty::Int(_)));
+                    };
                     let (l, x) = source(&args[0].node)?;
-                    let (r, y) = source(&args[1].node)?;
+                    let (r, y) = if args.len() == 2 {
+                        source(&args[1].node)?
+                    } else {
+                        (255, 0)
+                    };
                     plan.extend([code, slot(*destination)?, l, r]);
                     for value in [x, y] {
                         plan.extend((0..4).map(|j| (value >> (32 * j)) as u32));
