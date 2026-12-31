@@ -19,6 +19,7 @@ static_assert(65535ULL*code_limit<=0x7fffffff && code_limit<=UINT16_MAX);
 constexpr unsigned spill_frame=120+8*(64-12);
 constexpr unsigned wide_frame=120+16*(64-7);
 static_assert(spill_frame%16==8 && wide_frame%16==8);
+constexpr unsigned mir_blocks=0x80000000u;
 #include "allocate.cuh"
 static_assert(instruction_limit*sizeof(Live)==4096);
 struct Code {
@@ -143,6 +144,7 @@ __global__ void generate(const Plan* plans, Code* results, unsigned n,unsigned* 
     code.size=0;
     if (plans[i].kind==8) {
         Plan p=plans[i];
+        p.c&=~mir_blocks;
         if (!code.wide_sequence(p,stream+p.op)) code.size=0;
     }
     else if (plans[i].kind==7) {
@@ -186,6 +188,7 @@ static bool ok(cudaError_t status) {
     fprintf(stderr,"GPUIR CUDA: %s\n",cudaGetErrorString(status));
     return false;
 }
+#include "wide_blocks.cuh"
 #include "layout.cuh"
 #include "coff.cuh"
 static bool valid_slot(unsigned s,unsigned argc) {
@@ -213,42 +216,22 @@ int main() {
     std::vector<Plan> input(n);
     std::vector<Code> output(packed ? 0 : n);
     std::vector<unsigned> words;
+    bool has_wide=false;
     for (auto& p:input) {
         if (fread(&p,sizeof(Plan),1,stdin)!=1 || p.kind<1 || p.kind>8) return 1;
         if (p.kind==8) {
             if (!extended || !p.a || p.a>instruction_limit || !p.b || p.b>63) return 1;
-            const unsigned extra=p.c==2?p.b:0;
-            if (!extra && (p.b>2 || (p.c && ((p.c&255)!=1 || ((p.c>>8)&255)>8 ||
-                (p.c>>16)>(p.b==2?8u:0u))))) return 1;
+            const unsigned abi=p.c&~mir_blocks;
+            const unsigned extra=abi==2?p.b:0;
+            if (!extra && (p.b>2 || (abi && ((abi&255)!=1 || ((abi>>8)&255)>8 ||
+                (abi>>16)>(p.b==2?8u:0u))))) return 1;
+            if ((p.c&mir_blocks) && !abi) return 1;
             p.op=static_cast<unsigned>(words.size());
             words.resize(p.op+12*p.a+extra);
             unsigned* s=words.data()+p.op;
             if (fread(s,12*sizeof(unsigned),p.a,stdin)!=p.a) return 1;
-            if (extra) {
-                unsigned* types=s+12*p.a;
-                if (fread(types,sizeof(unsigned),extra,stdin)!=extra) return 1;
-                for (unsigned j=0;j<extra;j++) if (types[j]>8) return 1;
-            }
-            Live defined=p.b==1 ? 2 : 6;
-            unsigned checks=0;
-            for (unsigned j=0;j<p.a;++j,s+=12) {
-                if (!s[0] || s[0]==16 || s[0]>45 || (s[1]&255)>=64 || (s[1]>>8)>8) return 1;
-                if (s[0]>=41 && s[3]!=255) return 1;
-                const bool control=s[0]>=26 && s[0]<=28;
-                if ((control || s[0]==15 || s[0]>=29) && s[1]>=64) return 1;
-                if (!p.c && (s[0]>=26 || (j+1==p.a && s[1]!=0))) return 1;
-                if (p.c && j+1==p.a && !control) return 1;
-                if (s[0]==26 && (s[4]>=p.a || s[2]!=255)) return 1;
-                if (s[0]==27 && (s[4]>=p.a || s[5]>=p.a || s[2]>=64)) return 1;
-                if (s[0]==28 && s[2]!=0) return 1;
-                if (control && s[3]!=255) return 1;
-                if (s[0]==15 && ++checks>site_limit) return 1;
-                if (s[0]==15 && (s[1]!=s[2] || s[3]!=255 || j+1==p.a ||
-                    (s[8]!=26 && s[8]!=27 && (s[8]<40 || s[8]>45)))) return 1;
-                for (unsigned k=2;k<4;k++)
-                    if (s[k]!=255 && (s[k]>=64 || (!p.c && !(defined&(1ULL<<s[k]))))) return 1;
-                defined|=1ULL<<(s[1]&255);
-            }
+            if (extra && fread(s+12*p.a,sizeof(unsigned),extra,stdin)!=extra) return 1;
+            has_wide=true;
             continue;
         }
         if (p.kind==7) {
@@ -347,7 +330,19 @@ int main() {
         const size_t bytes=words.size()*sizeof(unsigned);
         good=ok(cudaMalloc(&stream,bytes)) && ok(cudaMemcpy(stream,words.data(),bytes,cudaMemcpyHostToDevice));
     }
-    if (good) {
+    bool rejected=false;
+    if (good && has_wide) {
+        DeviceBuffer<unsigned> invalid;
+        unsigned bad=0;
+        good=invalid.alloc(1) && ok(cudaMemset(invalid.p,0,sizeof(unsigned)));
+        if (good) {
+            prepare_wide<<<n,block_threads>>>(plans,stream,invalid.p);
+            good=ok(cudaGetLastError()) &&
+                ok(cudaMemcpy(&bad,invalid.p,sizeof(bad),cudaMemcpyDeviceToHost));
+            rejected=bad!=0;
+        }
+    }
+    if (good && !rejected) {
         auto needed=reinterpret_cast<unsigned*>(results+n);
         unsigned bytes=0;
         generate<<<(n+63)/64,64>>>(plans,results,n,stream,needed,nullptr);
@@ -373,6 +368,7 @@ int main() {
     if (results) cudaFree(results);
     cudaFree(plans);
     if (!good) return 2;
+    if (rejected) return 1;
     if (total.invalid) return 3;
     // Reject the entire batch before publishing a header or any earlier function.
     for (const auto& c:output) {

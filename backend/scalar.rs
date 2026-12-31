@@ -8,6 +8,7 @@ use rustc_middle::{
 pub(crate) const MAX_LABELS: usize = 128;
 pub(crate) const MAX_OPS: usize = 512;
 pub(crate) const MAX_SITES: usize = 48;
+const MIR_BLOCK: u32 = 0x8000_0000;
 
 pub fn required() -> bool {
     std::env::var("GPUIR_GPU_ONLY").as_deref() == Ok("1")
@@ -329,7 +330,7 @@ fn wide_source(x: &Operand<'_>) -> Option<(u32, u128)> {
 // Keep MIR locals virtual. The CUDA thread computes live ranges and allocates
 // pairs of machine words after the whole expression is available.
 fn wide_sequence<'tcx>(tcx: TyCtxt<'tcx>, body: &Body<'tcx>) -> Option<Vec<u32>> {
-    if body.local_decls.len() > 64 {
+    if body.local_decls.len() > 64 || body.basic_blocks.len() > MAX_OPS {
         return None;
     }
     let mut types = Vec::new();
@@ -378,13 +379,11 @@ fn wide_sequence<'tcx>(tcx: TyCtxt<'tcx>, body: &Body<'tcx>) -> Option<Vec<u32>>
     } else {
         body.args_iter()
             .fold(1, |word, a| word | (types[a.index()] << (8 * a.index())))
-    };
+    } | MIR_BLOCK;
     let mut plan = vec![8, 0, body.arg_count as u32, abi, 0];
     let mut checks = 0;
-    let mut starts = Vec::new();
-    let mut edges = Vec::new();
     for bb in body.basic_blocks.iter() {
-        starts.push(plan[1]);
+        let block_start = plan.len();
         for stmt in &bb.statements {
             let a = match &stmt.kind {
                 StatementKind::StorageLive(_)
@@ -496,8 +495,20 @@ fn wide_sequence<'tcx>(tcx: TyCtxt<'tcx>, body: &Body<'tcx>) -> Option<Vec<u32>>
                 plan[1] += 1;
             }
             TerminatorKind::Goto { target, .. } => {
-                edges.push((plan.len() + 4, *target));
-                plan.extend([26, 0, 255, 255, 0, 0, 0, 0, 0, 0, 0, 0]);
+                plan.extend([
+                    26,
+                    0,
+                    255,
+                    255,
+                    target.index() as u32 | MIR_BLOCK,
+                    0,
+                    0,
+                    0,
+                    0,
+                    0,
+                    0,
+                    0,
+                ]);
                 plan[1] += 1;
             }
             TerminatorKind::Call {
@@ -543,8 +554,20 @@ fn wide_sequence<'tcx>(tcx: TyCtxt<'tcx>, body: &Body<'tcx>) -> Option<Vec<u32>>
                     }
                     plan[1] += 1;
                 }
-                edges.push((plan.len() + 4, *to));
-                plan.extend([26, 0, 255, 255, 0, 0, 0, 0, 0, 0, 0, 0]);
+                plan.extend([
+                    26,
+                    0,
+                    255,
+                    255,
+                    to.index() as u32 | MIR_BLOCK,
+                    0,
+                    0,
+                    0,
+                    0,
+                    0,
+                    0,
+                    0,
+                ]);
                 plan[1] += 1;
             }
             TerminatorKind::SwitchInt { discr, targets } => {
@@ -559,15 +582,24 @@ fn wide_sequence<'tcx>(tcx: TyCtxt<'tcx>, body: &Body<'tcx>) -> Option<Vec<u32>>
                     if plan[1] as usize >= MAX_OPS {
                         return None;
                     }
-                    edges.push((plan.len() + 4, target));
-                    plan.extend([27, 0, source, 255, 0, plan[1] + 1, 0, 0]);
+                    plan.extend([
+                        27,
+                        0,
+                        source,
+                        255,
+                        target.index() as u32 | MIR_BLOCK,
+                        plan[1] + 1,
+                        0,
+                        0,
+                    ]);
                     plan.extend((0..4).map(|i| (value >> (32 * i)) as u32));
                     plan[1] += 1;
                 }
                 if first == plan[1] {
                     return None;
                 }
-                edges.push((plan.len() - 7, targets.otherwise()));
+                let last = plan.len() - 7;
+                plan[last] = targets.otherwise().index() as u32 | MIR_BLOCK;
             }
             TerminatorKind::Assert {
                 cond,
@@ -595,20 +627,30 @@ fn wide_sequence<'tcx>(tcx: TyCtxt<'tcx>, body: &Body<'tcx>) -> Option<Vec<u32>>
                 }
                 let pos = bb.terminator.source_info.span.source_callsite().lo().0;
                 plan.extend([15, flag, flag, 255, 0, 0, 0, 0, kind, pos, 0, 0]);
-                edges.push((plan.len() + 4, *target));
-                plan.extend([26, 0, 255, 255, 0, 0, 0, 0, 0, 0, 0, 0]);
+                plan.extend([
+                    26,
+                    0,
+                    255,
+                    255,
+                    target.index() as u32 | MIR_BLOCK,
+                    0,
+                    0,
+                    0,
+                    0,
+                    0,
+                    0,
+                    0,
+                ]);
                 plan[1] += 2;
             }
             _ => return None,
         }
+        plan[block_start + 1] |= MIR_BLOCK;
         if plan[1] as usize > MAX_OPS {
             return None;
         }
     }
-    for (pos, target) in edges {
-        plan[pos] = *starts.get(target.index())?;
-    }
-    if abi == 2 {
+    if abi == (2 | MIR_BLOCK) {
         plan.extend_from_slice(&types[1..=body.arg_count]);
     }
     Some(plan)
