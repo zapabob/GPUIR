@@ -490,13 +490,7 @@ pub fn compile(
     }
     for &(symbol, len, ref scope, spill_flag) in &frames {
         let end = if scope.thunk == 0 { len } else { scope.thunk };
-        descriptors.push([
-            symbol,
-            end,
-            scope.ranges.len() as u32 | spill_flag,
-            handlers,
-            ranges.len() as u32,
-        ]);
+        descriptors.push([symbol, end, scope.ranges.len() as u32 | spill_flag]);
         handlers += u32::from(scope.thunk != 0);
         for &(begin, end, index) in &scope.ranges {
             ranges.push([begin, end, scope.thunks[index]]);
@@ -522,7 +516,9 @@ pub fn compile(
         info,
         sites.calls.len() as u32,
         sites.panics.len() as u32,
-        frames.len() as u32,
+        // Bit 31 requests three-word frames. CUDA scans the scope counts
+        // to locate each frame's handler and range records.
+        frames.len() as u32 | 0x8000_0000,
         handlers,
         ranges.len() as u32,
     ]

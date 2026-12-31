@@ -3,6 +3,10 @@ use std::io::{Read, Write};
 use std::process::{Command, Stdio};
 
 fn tables(device: &str, words: &[u32]) -> std::process::Output {
+    batch(device, 1, words)
+}
+
+fn batch(device: &str, n: u32, words: &[u32]) -> std::process::Output {
     let mut child = Command::new(std::env::var_os("GPUIR_NATIVE").unwrap())
         .env("CUDA_VISIBLE_DEVICES", device)
         .stdin(Stdio::piped())
@@ -11,22 +15,91 @@ fn tables(device: &str, words: &[u32]) -> std::process::Output {
         .spawn()
         .unwrap();
     let mut input = child.stdin.take().unwrap();
-    // One simple leaf with an eight-byte name.
-    for v in [0xf0000001u32, 5, 1, 1, 0, 0, 8, 0x61616161, 0x62626262] {
-        input.write_all(&v.to_le_bytes()).unwrap();
+    input.write_all(&(0xf0000000 | n).to_le_bytes()).unwrap();
+    for _ in 0..n {
+        for v in [5u32, 1, 1, 0, 0] {
+            input.write_all(&v.to_le_bytes()).unwrap();
+        }
     }
-    let mut phase = [0; 58];
+    for i in 0..n {
+        input.write_all(&8u32.to_le_bytes()).unwrap();
+        input.write_all(format!("f{i:07}").as_bytes()).unwrap();
+    }
+    let mut phase = vec![0; 16 + 42 * n as usize];
     child
         .stdout
         .as_mut()
         .unwrap()
         .read_exact(&mut phase)
         .unwrap();
-    assert_eq!(phase[..4], 54u32.to_le_bytes());
+    assert_eq!(phase[..4], (12 + 42 * n).to_le_bytes());
     let bytes: Vec<_> = words.iter().flat_map(|w| w.to_le_bytes()).collect();
     input.write_all(&bytes).unwrap();
     drop(input);
     child.wait_with_output().unwrap()
+}
+
+#[test]
+fn compact_frames() {
+    let n = 1025u32;
+    let mut full = vec![16 * n, n, 0, 0, n, 0, 0];
+    let mut compact = full.clone();
+    compact[4] |= 1 << 31;
+    let mut ranges = Vec::new();
+    let mut handlers = 0;
+    let mut offsets = Vec::new();
+    for i in 0..n {
+        let (flags, count) = [(0, 0), (1 << 31, 2), (1 << 30, 0), (0, 1)][i as usize % 4];
+        let frame = [i, 16, flags | count];
+        let first = ranges.len() as u32 / 3;
+        full.extend(frame);
+        full.extend([handlers, first]);
+        compact.extend(frame);
+        if count > 0 {
+            offsets.push((i, 8 + 16 * (handlers + first)));
+            handlers += 1;
+        }
+        for j in 0..count {
+            ranges.extend([j + 1, j + 2, 12]);
+        }
+    }
+    for request in [&mut full, &mut compact] {
+        request[5] = handlers;
+        request[6] = ranges.len() as u32 / 3;
+        request.extend(&ranges);
+    }
+    for device in ["0", "1"] {
+        let legacy = batch(device, n, &full);
+        let result = batch(device, n, &compact);
+        assert!(legacy.status.success() && result.status.success());
+        assert_eq!(legacy.stdout, result.stdout);
+        for &(i, offset) in &offsets {
+            let start = 144 + 12 * i as usize + 8;
+            assert_eq!(result.stdout[start..start + 4], offset.to_le_bytes());
+        }
+        for (request, idx) in [
+            (&compact, 5),
+            (&full, 7 + 5 * 512 + 4),
+            (&compact, 7 + 3 * 1024),
+        ] {
+            let mut bad = request.clone();
+            bad[idx] += 1;
+            let out = batch(device, n, &bad);
+            assert_eq!(out.status.code(), Some(5));
+            assert!(out.stdout.is_empty());
+        }
+        for bad in [
+            &[16, 1, 1, 0, 0, 0, 0, 16, 0][..],
+            &[16, 1, 1, 0, 0, 0, 0, 0, 1],
+            &[16, 1, 0, 1, 0, 0, 0, 4, 0, 0, 0],
+            &[16, 1, 0, 1, 0, 0, 0, 5, 0, 0, 16],
+            &[16, 1, 0, 0, 0, 0, 1, 0, 1, 2],
+        ] {
+            let out = tables(device, bad);
+            assert_eq!(out.status.code(), Some(5));
+            assert!(out.stdout.is_empty());
+        }
+    }
 }
 
 #[test]

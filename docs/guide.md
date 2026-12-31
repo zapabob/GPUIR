@@ -11,7 +11,9 @@ Run all commands from the repository root. Use the pinned nightly for back-end e
 | rustc on the CPU | Checks types and borrows, specialises generic functions and produces optimised MIR. |
 | GPUIR on the CPU | Reads layouts and control flow, then groups supported functions into a batch. |
 | CUDA on the GPU | Selects x86-64 instructions and assigns temporary storage. For packed output, CUDA checks function sizes and site counts, then uses a parallel prefix scan to assign offsets for code, long names and per-function records. It writes the code, symbols, sizes and relocation sites into one buffer. |
-| CPU and GPU | rustc resolves panic symbols and source locations. CUDA generates the COFF headers, relocations and Win64 unwind tables. The host checks the layout and writes the object file. |
+| CPU and GPU | rustc resolves panic symbols and source locations. CUDA checks relocation requests, computes handler and scope offsets and generates the COFF headers, relocations and Win64 unwind tables. The host checks the layout and writes the object file. |
+
+Build the Rust back end and CUDA generator from the same revision. The back end sets bit 31 of the second-phase frame count to send three words per frame (symbol, end offset and flagged scope count). The generator computes two offsets per frame with a parallel prefix scan. It also accepts the earlier five-word format and checks its supplied offsets. Older generators cannot read compact requests.
 
 ## Rust results and error handling
 
