@@ -133,6 +133,29 @@ pub fn check(uuid: &str) {
     let target = 12 + u32::from_le_bytes(body[8..12].try_into().unwrap()) as usize;
     assert!(target > 4096);
     assert_eq!(&body[target..], &code[7..]);
+    // Keep every temporary live solely through its pointer operand. The
+    // last one must still land at RSP+528, even for a write through it.
+    for store in [false, true] {
+        let mut indirect = pressure[..61].to_vec();
+        for slot in 5..64 {
+            let pointer = 0x40000040 | slot;
+            let mut access = op(257, if store { pointer } else { 0 });
+            access[2] = if store { 0 } else { pointer };
+            indirect.push(access);
+        }
+        indirect.push(ret);
+        let result = run(uuid, 1, indirect.len() as u32, &indirect, 0);
+        let mut expected = vec![0x48, 0x8b, 0x94, 0x24];
+        expected.extend(528u32.to_le_bytes());
+        expected.extend([0x48, if store { 0x89 } else { 0x8b }, 0x02]);
+        assert!(result.windows(expected.len()).any(|w| w == expected));
+    }
+    for invalid in [0x40000000, 0x40000040, 0x40000081, 0x7fffffff] {
+        let mut read = op(257, 0);
+        read[2] = invalid;
+        run(uuid, 1, 2, &[op(0, 0), read], 1);
+        run(uuid, 1, 2, &[op(0, 0), op(257, invalid)], 1);
+    }
     run(uuid, 129, 129, &[], 1);
     run(uuid, 1, 513, &[], 1);
     let mut invalid: Vec<_> = (0..128).map(|i| op(0, i)).collect();

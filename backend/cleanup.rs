@@ -12,12 +12,12 @@ pub fn method<'tcx>(tcx: TyCtxt<'tcx>, t: ty::Ty<'tcx>) -> Option<ty::Instance<'
     if layout.size.bytes() != 8 || layout.align.bytes() > 8 {
         return None;
     }
-    Some(element(tcx, t)?.0)
+    element(tcx, t)
 }
 
-// Vector elements live at their full layout. Only scalar fields may
-// accompany the unique mutable reference, so no field needs drop glue.
-pub fn element<'tcx>(tcx: TyCtxt<'tcx>, t: ty::Ty<'tcx>) -> Option<(ty::Instance<'tcx>, usize)> {
+// Vector elements can contain multiple mutable references. No field
+// may require further drop glue after the method returns.
+pub fn element<'tcx>(tcx: TyCtxt<'tcx>, t: ty::Ty<'tcx>) -> Option<ty::Instance<'tcx>> {
     let ty::Adt(def, args) = t.kind() else {
         return None;
     };
@@ -27,7 +27,7 @@ pub fn element<'tcx>(tcx: TyCtxt<'tcx>, t: ty::Ty<'tcx>) -> Option<(ty::Instance
     let env = ty::TypingEnv::fully_monomorphized();
     let layout = tcx.layout_of(env.as_query_input(t)).ok()?;
     let cx = ty::layout::LayoutCx::new(tcx, env);
-    let mut reference = None;
+    let mut has_reference = false;
     for index in 0..def.non_enum_variant().fields.len() {
         let field = layout.field(&cx, index).ty;
         match field.kind() {
@@ -35,20 +35,18 @@ pub fn element<'tcx>(tcx: TyCtxt<'tcx>, t: ty::Ty<'tcx>) -> Option<(ty::Instance
                 if m.is_mut()
                     && matches!(v.kind(), ty::Uint(ty::UintTy::U32 | ty::UintTy::U64)) =>
             {
-                if reference.replace(index).is_some() {
-                    return None;
-                }
+                has_reference = true;
             }
             ty::Uint(ty::UintTy::U32 | ty::UintTy::U64)
             | ty::Int(ty::IntTy::I32 | ty::IntTy::I64) => {}
             _ => return None,
         }
     }
+    if !has_reference {
+        return None;
+    }
     let did = def.destructor(tcx)?.did;
-    Some((
-        ty::Instance::try_resolve(tcx, env, did, args).ok()??,
-        reference?,
-    ))
+    ty::Instance::try_resolve(tcx, env, did, args).ok()?
 }
 
 // Follow rustc's order, rejecting any cleanup whose effects we cannot reproduce.

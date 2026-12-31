@@ -1,6 +1,11 @@
 // The instruction graph is private to one CUDA thread. Slots 0..4 are fixed
 // by the calling convention and all remaining virtual locals may share storage.
 using Live = unsigned long long;
+// A local reference uses bits 0..5 for its pointer and bit 6 for a qword.
+// The top two bits distinguish it from argument fields and immediates.
+__host__ __device__ bool local_ref(unsigned slot) {
+    return (slot>>30)==1;
+}
 __device__ Live local_bit(unsigned slot) {
     return slot<64 ? (1ULL<<slot) : 0;
 }
@@ -28,7 +33,10 @@ __device__ bool allocate_slots(Plan plan,unsigned* stream,unsigned* labels,Live*
                       (op>=25 && op<=28))?0:in[i+1];
             if (branch(op)) out|=in[labels[s[1]]];
             Live def=assigns(op)?local_bit(s[1]):0;
+            // A store through a pointer uses the pointer, never defines it.
             Live use=local_bit(s[2])|local_bit(s[3]);
+            for (unsigned j=1;j<=3;j++)
+                if (local_ref(s[j])) use|=local_bit(s[j]&63);
             Live next=(out&~def)|use;
             if (next!=in[i]) {changed=true;in[i]=next;}
             active|=def|use;
@@ -55,6 +63,8 @@ __device__ bool allocate_slots(Plan plan,unsigned* stream,unsigned* labels,Live*
         auto s=stream+i*8;
         if (assigns(s[0]&255) && s[1]<64) s[1]=physical[s[1]];
         for (unsigned j=2;j<=3;j++) if (s[j]<64) s[j]=physical[s[j]];
+        for (unsigned j=1;j<=3;j++)
+            if (local_ref(s[j])) s[j]=(s[j]&~63u)|physical[s[j]&63];
     }
     return true;
 }

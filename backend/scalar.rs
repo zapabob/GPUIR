@@ -831,42 +831,11 @@ fn translate<'tcx>(
             flags(word_base(tcx, decl.ty))?;
         }
     }
-    // Cache immutable integer fields before replacing the receiver home
-    // with its mutable reference. Back edges skip this entry sequence.
-    let mut fields = Vec::new();
-    let mut reference = None;
     if dropping {
         let ty::Ref(_, record, _) = body.local_decls[Local::from_usize(1)].ty.kind() else {
             return None;
         };
-        let (_, index) = crate::cleanup::element(tcx, record)?;
-        let ty::Adt(def, _) = record.kind() else {
-            return None;
-        };
-        let layout = tcx
-            .layout_of(ty::TypingEnv::fully_monomorphized().as_query_input(record))
-            .ok()?;
-        let cx = ty::layout::LayoutCx::new(tcx, ty::TypingEnv::fully_monomorphized());
-        for i in 0..def.non_enum_variant().fields.len() {
-            let offset = layout.fields.offset(i).bytes();
-            if offset > 0x7fffff {
-                return None;
-            }
-            let base = 0x80000001 | (offset as u32) << 8;
-            if i == index {
-                reference = Some((index, base | 32));
-                fields.push(None);
-            } else {
-                if locals >= 60 {
-                    return None;
-                }
-                fields.push(Some((
-                    locals,
-                    base | memory_width(layout.field(&cx, i).ty)?,
-                )));
-                locals += 1;
-            }
-        }
+        crate::cleanup::element(tcx, record)?;
     }
     let mode = |x: &Operand<'tcx>| flags(word_base(tcx, x.ty(&body.local_decls, tcx)));
     let place = |p: Place<'tcx>| {
@@ -904,9 +873,6 @@ fn translate<'tcx>(
                     64 - i as u32
                 })
             }
-            [ProjectionElem::Deref, ProjectionElem::Field(field, _)] if dropping && i == 1 => {
-                Some(fields.get(field.index())?.as_ref()?.0)
-            }
             [ProjectionElem::Deref, ProjectionElem::Field(field, t)]
                 if i > 0 && i <= body.arg_count =>
             {
@@ -925,11 +891,21 @@ fn translate<'tcx>(
                 if offset > 0x7fffff {
                     return None;
                 }
-                let width = memory_width(t)?;
+                let width = if dropping && t.is_ref() {
+                    32
+                } else {
+                    memory_width(t)?
+                };
                 Some(0x80000000 | (offset as u32) << 8 | width | i as u32)
             }
             [ProjectionElem::Deref] if aliases[i] => {
-                Some(0x80000001 | memory_width(p.ty(&body.local_decls, tcx).ty)?)
+                // The allocator tracks the local pointer through both reads and stores.
+                let wide = match memory_width(p.ty(&body.local_decls, tcx).ty)? {
+                    16 => 0,
+                    32 => 64,
+                    _ => return None,
+                };
+                Some(0x40000000 | wide | i as u32)
             }
             [ProjectionElem::Deref]
                 if i > 0 && i <= body.arg_count && body.local_decls[p.local].ty.is_ref() =>
@@ -1013,12 +989,6 @@ fn translate<'tcx>(
         if body.local_decls[a].ty.is_bool() || tagged_arg(a.index()) {
             emit(5, a.index() as u32, (a.index() as u32, 0), (255, 1));
         }
-    }
-    if dropping {
-        for &(slot, source) in fields.iter().flatten() {
-            emit(257, slot, (source, 0), zero);
-        }
-        emit(257, 1, (reference?.1, 0), zero);
     }
     let mut protected = false;
     let mut needs_handler = false;
@@ -1108,11 +1078,16 @@ fn translate<'tcx>(
                 let Rvalue::Use(Operand::Copy(src) | Operand::Move(src), _) = &pair.1 else {
                     return None;
                 };
-                if src.local.index() != 1
-                    || !matches!(src.projection[..],[ProjectionElem::Deref,ProjectionElem::Field(f,_)] if f.index()==reference?.0)
+                if !((src.local.index() == 1
+                    && matches!(
+                        src.projection[..],
+                        [ProjectionElem::Deref, ProjectionElem::Field(..)]
+                    ))
+                    || src.as_local().is_some_and(|l| aliases[l.index()]))
                 {
                     return None;
                 }
+                emit(257, pair.0.local.index() as u32, (place(*src)?, 0), zero);
                 continue;
             }
             if let Some(index) = guards.iter().position(|g| pair.0.as_local() == Some(g.0)) {

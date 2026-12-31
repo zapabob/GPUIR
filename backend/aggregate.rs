@@ -963,7 +963,7 @@ fn release<'t>(
         out.emit(257, left, (node.fields.get(1)?.slot, 0), ZERO);
         out.emit(0, head, ZERO, ZERO);
         out.emit(277, done, (left, 0), ZERO);
-        if let Some((method, _)) = crate::cleanup::element(tcx, elem) {
+        if let Some(method) = crate::cleanup::element(tcx, elem) {
             // Drop takes &mut Self. The receiver is the element's address,
             // not its reference field. The unit rejects unwinding methods.
             let symbol = tcx.symbol_name(method).name;

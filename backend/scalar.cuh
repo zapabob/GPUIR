@@ -19,8 +19,24 @@ __device__ void field_base(unsigned slot) {
     else if (arg==4) emit(0x4c,0x89,0xc2);
     else stack(0x48,0x8b,0x54,8+8*arg);
 }
+__device__ void load_local(unsigned slot, unsigned reg) {
+    if (slot>=12) {
+        emit(reg>=8?0x4c:0x48,0x8b,0x84+((reg&7)<<3),0x24);
+        imm(120+8*(slot-12));
+    } else if (slot < 4) {
+        stack(0x48,0x8b,0x44+(reg<<3),8+slot*8);
+    } else if (slot < 8) {
+        emit(0x49,0x8b,0xc0+(reg<<3)+slot-4);
+    } else {
+        emit(0x66,0x48,0x0f,0x7e,0xc0+((slot-8)<<3)+reg);
+    }
+}
 __device__ void store_slot(unsigned slot, unsigned reg) {
-    if (slot>=12 && slot<64) {
+    if (local_ref(slot)) {
+        load_local(slot&63,2);
+        if (slot&64) byte(0x48);
+        emit(0x89,0x02+(reg<<3));
+    } else if (slot>=12 && slot<64) {
         emit(reg>=8?0x4c:0x48,0x89,0x84+((reg&7)<<3),0x24);
         imm(120+8*(slot-12));
     } else if (slot>=64) {
@@ -40,22 +56,19 @@ __device__ void store_slot(unsigned slot, unsigned reg) {
 __device__ void load_slot(unsigned slot, unsigned reg, const unsigned* literal) {
     if (slot==255) {
         emit(0x48,0xb8+reg);imm(literal[0]);imm(literal[1]);
-    } else if (slot>=12 && slot<64) {
-        emit(reg>=8?0x4c:0x48,0x8b,0x84+((reg&7)<<3),0x24);
-        imm(120+8*(slot-12));
-    } else if (slot>=64) {
+    } else if (slot<64) {
+        load_local(slot,reg);
+    } else if (local_ref(slot)) {
+        load_local(slot&63,2);
+        if (slot&64) byte(0x48);
+        emit(0x8b,0x02+(reg<<3));
+    } else {
         field_base(slot);
         unsigned width=slot&0x70;
         if (width==32) byte(0x48);
         if (width>=48) emit(0x0f,width==48?0xb6:0xb7);
         else byte(0x8b);
         byte(0x82+(reg<<3));imm((slot>>8)&0x7fffff);
-    } else if (slot < 4) {
-        stack(0x48,0x8b,0x44+(reg<<3),8+slot*8);
-    } else if (slot < 8) {
-        emit(0x49,0x8b,0xc0+(reg<<3)+slot-4);
-    } else {
-        emit(0x66,0x48,0x0f,0x7e,0xc0+((slot-8)<<3)+reg);
     }
 }
 // Use XMM4 and XMM5 as scratch. Unordered comparisons must follow Rust's NaN rules.

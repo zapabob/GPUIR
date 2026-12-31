@@ -190,6 +190,7 @@ static bool ok(cudaError_t status) {
 #include "coff.cuh"
 static bool valid_slot(unsigned s,unsigned argc) {
     if (s<64) return true;
+    if (local_ref(s)) return (s&~127u)==0x40000000u && (s&63)!=0;
     unsigned width=s&0x70, arg=s&15;
     if (!(s>>31) || width<16 || width>64 || arg>argc) return false;
     if (!(s&128)) return arg>0;
