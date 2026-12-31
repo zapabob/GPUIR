@@ -179,6 +179,10 @@ pub fn unit(tcx: TyCtxt<'_>) -> Result<crate::bridge::Unit, String> {
                 if let ty::InstanceKind::Shim(ty::ShimKind::DropGlue(_, Some(t))) = instance.def {
                     // The generated buffer loop consumes the corresponding slice glue.
                     let t = if let ty::Slice(element) = t.kind() {
+                        if crate::cleanup::method(tcx, element).is_some() {
+                            allocation_helpers.push(path);
+                            continue;
+                        }
                         element
                     } else {
                         t
@@ -304,7 +308,7 @@ pub fn unit(tcx: TyCtxt<'_>) -> Result<crate::bridge::Unit, String> {
                     .try_into()
                     .map_err(|_| "too many helper symbols")?;
                 if let Some((plan, cleanup)) =
-                    crate::aggregate::guarded_push(tcx, body, &modes, index)
+                    crate::aggregate::guarded_push(tcx, body, &modes, &targets, index)
                 {
                     let helper = format!("{name}_gpuir_release");
                     if !names.insert(helper.clone()) {
@@ -322,7 +326,7 @@ pub fn unit(tcx: TyCtxt<'_>) -> Result<crate::bridge::Unit, String> {
                     continue;
                 }
                 let plan = crate::scalar::indirect_results(tcx, body, &targets, &modes)
-                    .or_else(|| crate::aggregate::lower(tcx, body, &modes))
+                    .or_else(|| crate::aggregate::lower(tcx, body, &modes, &targets))
                     .ok_or_else(|| format!("{name}: unsupported aggregate ABI or MIR"))?;
                 // Zero-sized buffers can consume allocation or drop helpers
                 // without emitting a runtime call.
@@ -402,7 +406,7 @@ pub fn unit(tcx: TyCtxt<'_>) -> Result<crate::bridge::Unit, String> {
                 let modes = std::iter::once(&abi.ret.mode)
                     .chain(abi.args.iter().map(|a| &a.mode))
                     .collect::<Vec<_>>();
-                if let Some(plan) = crate::aggregate::lower(tcx, body, &modes) {
+                if let Some(plan) = crate::aggregate::lower(tcx, body, &modes, &targets) {
                     programs.push((name, plan));
                     continue;
                 }

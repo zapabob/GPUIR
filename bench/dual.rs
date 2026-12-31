@@ -42,6 +42,7 @@ fn check(dir: &Path, uuid: &str, name: &str, arch: &str) -> Result<()> {
         ("push_branch", "push_branch", 10),
         ("zero_size", "zero_size", 7),
         ("release_buffers", "release_buffers", 10),
+        ("drop_items", "drop_items", 10),
         ("unsupported_owned", "", 0),
         ("unsupported_push", "", 0),
         ("unsupported_push_flags", "", 0),
@@ -57,6 +58,7 @@ fn check(dir: &Path, uuid: &str, name: &str, arch: &str) -> Result<()> {
         ("guards_abort", "guards", 6),
         ("unsupported_future", "", 0),
         ("unsupported_drop", "", 0),
+        ("unsupported_item_drop", "", 0),
         ("unsupported", "", 0),
     ] {
         let (source, panic) = if let Some(base) = case.strip_suffix("_abort") {
@@ -123,7 +125,7 @@ fn check(dir: &Path, uuid: &str, name: &str, arch: &str) -> Result<()> {
                         "unsupported aggregate ABI or MIR"
                     } else if case == "unsupported_future" {
                         "unsupported poll layout"
-                    } else if case == "unsupported_drop" {
+                    } else if matches!(case, "unsupported_drop" | "unsupported_item_drop") {
                         "unsupported destructor body"
                     } else {
                         "unsupported type u128"
@@ -147,6 +149,7 @@ fn check(dir: &Path, uuid: &str, name: &str, arch: &str) -> Result<()> {
             "push_branch" => 10,
             "zero_size" => 5,
             "release_buffers" => 9,
+            "drop_items" => 8,
             "callbacks" => count,
             "futures" => 5,
             "features" | "features_abort" => 3,
@@ -178,6 +181,7 @@ fn check(dir: &Path, uuid: &str, name: &str, arch: &str) -> Result<()> {
                     && (case != "push_many" || s.split_whitespace().any(|v| v == "scopes=4"))
                     && (case != "push_chain" || s.split_whitespace().any(|v| v == "scopes=8"))
                     && (case != "push_branch" || s.split_whitespace().any(|v| v == "scopes=8"))
+                    && (case != "drop_items" || s.split_whitespace().any(|v| v == "scopes=2"))
             })
             || (case == "wide_flow"
                 && !log.lines().any(|s| {
@@ -244,6 +248,7 @@ fn check(dir: &Path, uuid: &str, name: &str, arch: &str) -> Result<()> {
             "growth"=>"65536 integer pushes, 65536 flow cases, 65536 aggregate pushes, aligned blocks, float bits and failed reallocation passed",
             "zero_size"=>"65536 zero-sized cases, no allocations and three overflow panics passed",
             "release_buffers"=>"65536 buffer release cases passed",
+            "drop_items"=>"65536 counter drops, 65536 nested drops and three guarded paths passed",
             "wide_flow"=>"65536 wide switch and loop cases passed",
             "spills"=>"65536 spill cases and four unwinds passed",
             "arms"=>"65536 enum moves and 41-way matches passed",

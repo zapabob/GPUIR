@@ -898,6 +898,7 @@ pub(crate) fn capacity<'t>(tcx: TyCtxt<'t>, b: &Body<'t>, modes: &[&PassMode]) -
 // trivially droppable leaves. None of these calls can unwind.
 fn release<'t>(
     tcx: TyCtxt<'t>,
+    targets: &[String],
     mut t: ty::Ty<'t>,
     mut node: &Node,
     out: &mut Stream,
@@ -953,13 +954,6 @@ fn release<'t>(
     if elem.needs_drop(tcx, env) {
         // Inspect only the initialised prefix. Keep the outer allocation
         // alive while the inner descriptors are loaded in element order.
-        let ty::Adt(child, _) = elem.kind() else {
-            return None;
-        };
-        if child.did().krate != def.did().krate || item.size.bytes() != 24 {
-            return None;
-        }
-        let mut entry = Node::layout(&cx, item, 0, &mut 256)?;
         let cursor = fresh()?;
         let left = fresh()?;
         let head = out.label()?;
@@ -969,15 +963,33 @@ fn release<'t>(
         out.emit(257, left, (node.fields.get(1)?.slot, 0), ZERO);
         out.emit(0, head, ZERO, ZERO);
         out.emit(277, done, (left, 0), ZERO);
-        entry.leaves(&mut |word| {
-            if word.width != 32 || word.offset > 16 {
+        if let Some(method) = crate::cleanup::method(tcx, elem) {
+            // Drop takes &mut Self. The receiver is the element's address,
+            // not its reference field. The unit rejects unwinding methods.
+            let symbol = tcx.symbol_name(method).name;
+            let index = targets
+                .binary_search_by(|name| name.as_str().cmp(symbol))
+                .ok()?;
+            out.emit(39, 0, (cursor, 0), ZERO);
+            out.emit(40, fresh()?, ZERO, (255, ((index as u64) << 32) | 1));
+        } else {
+            let ty::Adt(child, _) = elem.kind() else {
+                return None;
+            };
+            if child.did().krate != def.did().krate || item.size.bytes() != 24 {
                 return None;
             }
-            word.slot = fresh()?;
-            out.emit(47, word.slot, (cursor, 0), (255, word.offset.into()));
-            Some(())
-        })?;
-        release(tcx, elem, &entry, out, fresh, next)?;
+            let mut entry = Node::layout(&cx, item, 0, &mut 256)?;
+            entry.leaves(&mut |word| {
+                if word.width != 32 || word.offset > 16 {
+                    return None;
+                }
+                word.slot = fresh()?;
+                out.emit(47, word.slot, (cursor, 0), (255, word.offset.into()));
+                Some(())
+            })?;
+            release(tcx, targets, elem, &entry, out, fresh, next)?;
+        }
         out.emit(0, next, ZERO, ZERO);
         out.emit(258, cursor, (cursor, 0), (255, item.size.bytes()));
         out.emit(259, left, (left, 0), (255, 1));
@@ -1249,8 +1261,13 @@ impl Stream {
         Some(())
     }
 }
-pub fn lower<'t>(tcx: TyCtxt<'t>, b: &Body<'t>, modes: &[&PassMode]) -> Option<Vec<u32>> {
-    lower_inner(tcx, b, modes, None)
+pub fn lower<'t>(
+    tcx: TyCtxt<'t>,
+    b: &Body<'t>,
+    modes: &[&PassMode],
+    targets: &[String],
+) -> Option<Vec<u32>> {
+    lower_inner(tcx, b, modes, targets, None)
 }
 
 // Follow immutable buffer descriptors through moves. At a join, the same
@@ -1466,6 +1483,7 @@ pub fn guarded_push<'t>(
     tcx: TyCtxt<'t>,
     b: &Body<'t>,
     modes: &[&PassMode],
+    targets: &[String],
     handler: u32,
 ) -> Option<(Vec<u32>, Vec<u32>)> {
     if !(2..=4).contains(&b.arg_count)
@@ -1514,7 +1532,7 @@ pub fn guarded_push<'t>(
             Some(())
         })?;
         // Prove the entire drop tree is supported before permitting an opaque move.
-        release(tcx, owner, &node, &mut cleanup, &mut fresh, next)?;
+        release(tcx, targets, owner, &node, &mut cleanup, &mut fresh, next)?;
         cleanup.emit(0, next, ZERO, ZERO);
     }
     cleanup.emit(22, 0, ZERO, ZERO);
@@ -1522,13 +1540,17 @@ pub fn guarded_push<'t>(
         return None;
     }
     cleanup.0[1] = ((cleanup.0.len() - 5) / 8) as u32;
-    Some((lower_inner(tcx, b, modes, Some(guards))?, cleanup.0))
+    Some((
+        lower_inner(tcx, b, modes, targets, Some(guards))?,
+        cleanup.0,
+    ))
 }
 
 fn lower_inner<'t>(
     tcx: TyCtxt<'t>,
     b: &Body<'t>,
     modes: &[&PassMode],
+    targets: &[String],
     guard: Option<PushGuards>,
 ) -> Option<Vec<u32>> {
     if modes.len() != b.arg_count + 1
@@ -1920,6 +1942,7 @@ fn lower_inner<'t>(
             } => {
                 release(
                     tcx,
+                    targets,
                     p.ty(&b.local_decls, tcx).ty,
                     place(&vars, *p)?,
                     &mut out,
