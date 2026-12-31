@@ -878,14 +878,14 @@ fn capacity<'t>(tcx: TyCtxt<'t>, b: &Body<'t>, modes: &[&PassMode]) -> Option<Ve
     out.0[1] = ((out.0.len() - 5) / 8) as u32;
     Some(out.0)
 }
-// Only Global buffers whose elements require no drop glue can be released
-// with one non-unwinding call. Capacity, not length, determines the layout.
+// The only supported destructor tree consists of Global buffers and
+// trivially droppable leaves. None of these calls can unwind.
 fn release<'t>(
     tcx: TyCtxt<'t>,
     mut t: ty::Ty<'t>,
     mut node: &Node,
     out: &mut Stream,
-    bytes: u32,
+    fresh: &mut impl FnMut() -> Option<u32>,
     target: u32,
 ) -> Option<()> {
     let env = ty::TypingEnv::fully_monomorphized();
@@ -913,7 +913,6 @@ fn release<'t>(
     if alloc.did().krate != def.did().krate
         || ty::print::with_no_trimmed_paths!(tcx.def_path_str(alloc.did()))
             != "alloc::alloc::Global"
-        || elem.needs_drop(tcx, env)
     {
         return None;
     }
@@ -935,7 +934,42 @@ fn release<'t>(
     {
         return None;
     }
+    if elem.needs_drop(tcx, env) {
+        // Inspect only the initialised prefix. Keep the outer allocation
+        // alive while the inner descriptors are loaded in element order.
+        let ty::Adt(child, _) = elem.kind() else {
+            return None;
+        };
+        if child.did().krate != def.did().krate || item.size.bytes() != 24 {
+            return None;
+        }
+        let mut entry = Node::layout(&cx, item, 0, &mut 256)?;
+        let cursor = fresh()?;
+        let left = fresh()?;
+        let head = out.label()?;
+        let next = out.label()?;
+        let done = out.label()?;
+        out.emit(257, cursor, (ptr.slot, 0), ZERO);
+        out.emit(257, left, (node.fields.get(1)?.slot, 0), ZERO);
+        out.emit(0, head, ZERO, ZERO);
+        out.emit(277, done, (left, 0), ZERO);
+        entry.leaves(&mut |word| {
+            if word.width != 32 || word.offset > 16 {
+                return None;
+            }
+            word.slot = fresh()?;
+            out.emit(47, word.slot, (cursor, 0), (255, word.offset.into()));
+            Some(())
+        })?;
+        release(tcx, elem, &entry, out, fresh, next)?;
+        out.emit(0, next, ZERO, ZERO);
+        out.emit(258, cursor, (cursor, 0), (255, item.size.bytes()));
+        out.emit(259, left, (left, 0), (255, 1));
+        out.emit(20, head, ZERO, ZERO);
+        out.emit(0, done, ZERO, ZERO);
+    }
     if item.size.bytes() != 0 {
+        let bytes = fresh()?;
         out.emit(277, target, (cap.slot, 0), ZERO);
         out.emit(260, bytes, (cap.slot, 0), (255, item.size.bytes()));
         out.emit(39, 0, (ptr.slot, 0), ZERO);
@@ -1244,7 +1278,7 @@ pub fn lower<'t>(tcx: TyCtxt<'t>, b: &Body<'t>, modes: &[&PassMode]) -> Option<V
                     p.ty(&b.local_decls, tcx).ty,
                     place(&vars, *p)?,
                     &mut out,
-                    fresh()?,
+                    &mut fresh,
                     target.index() as u32,
                 )?;
             }

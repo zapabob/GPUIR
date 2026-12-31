@@ -37,7 +37,9 @@ This path checks the pinned compiler's 24-byte vector layout and requires a zero
 
 The [capacity examples](../examples/capacity.rs) return a fresh `Vec<T>` from `Vec::with_capacity` with a constant or a `usize` argument. This requires the pinned compiler's two-block construction, non-zero-sized elements and Rust's `Global` allocator. CUDA emits Win64 code that checks the byte count before multiplication, skips allocation for zero capacity and calls the host programme's Rust allocator. An excessive capacity panics. A null allocation invokes Rust's allocation error handler.
 
-The [buffer release examples](../examples/release_buffers.rs) drop a `String` or a `Vec<T>` in the generated function. This requires Rust's `Global` allocator and elements that need no destructor. The code passes the original pointer, allocated byte count and alignment to Rust's deallocator. A zero capacity or a zero-sized element requires no deallocation. The [negative test](../tests/native/unsupported_owned.rs) checks that the compiler rejects an attempt to discard a `Vec<String>` whose elements need individual drops. Growth still takes place in the caller.
+The [buffer release examples](../examples/release_buffers.rs) drop strings and vectors, including `Vec<String>`, `Vec<Vec<u64>>` and `Vec<Vec<String>>`. Each vector must use Rust's `Global` allocator. The generated loop visits initialised elements in order, releases their buffers and then releases the enclosing allocation. The loop uses the length to count elements and the capacity to calculate the allocation size. Empty vectors with reserved capacity still own memory.
+
+This path supports nested buffers ending in elements that need no destructor. The [negative test](../tests/native/unsupported_owned.rs) rejects `Vec<Arc<u64>>`, which requires reference counting. Custom destructors and unwinding through element destruction remain unsupported on this path. Growth still takes place in the caller.
 
 ## Limits of direct generation
 

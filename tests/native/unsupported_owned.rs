@@ -1,14 +1,14 @@
 #![no_std]
 extern crate alloc;
-use alloc::string::String;
+use alloc::sync::Arc;
 
 // The other owner must be destroyed. A descriptor move alone would leak it.
 #[inline(never)]
 pub fn choose(
-    a: alloc::vec::Vec<String>,
-    b: alloc::vec::Vec<String>,
+    a: alloc::vec::Vec<Arc<u64>>,
+    b: alloc::vec::Vec<Arc<u64>>,
     first: bool,
-) -> alloc::vec::Vec<String> {
+) -> alloc::vec::Vec<Arc<u64>> {
     if first {
         a
     } else {

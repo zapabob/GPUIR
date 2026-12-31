@@ -35,7 +35,7 @@ fn check(dir: &Path, uuid: &str, name: &str, arch: &str) -> Result<()> {
         ("literals", "literals", 15),
         ("owned", "owned", 24),
         ("capacity", "capacity", 5),
-        ("release_buffers", "release_buffers", 7),
+        ("release_buffers", "release_buffers", 10),
         ("unsupported_owned", "", 0),
         ("callbacks", "callbacks", 7),
         ("guards", "guards", 6),
@@ -123,7 +123,7 @@ fn check(dir: &Path, uuid: &str, name: &str, arch: &str) -> Result<()> {
         let frames = match case {
             "guards" | "guards_abort" => 4,
             "capacity" => 5,
-            "release_buffers" => 6,
+            "release_buffers" => 9,
             "callbacks" => count,
             "futures" => 5,
             "features" | "features_abort" => 3,

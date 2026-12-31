@@ -1,6 +1,22 @@
 #![no_std]
 extern crate alloc;
 #[inline(never)]
+pub fn choose_strings(a: Vec<String>, b: Vec<String>, first: bool) -> Vec<String> {
+    if first {
+        a
+    } else {
+        b
+    }
+}
+#[inline(never)]
+pub fn nested(v: Vec<Vec<u64>>) {
+    drop(v)
+}
+#[inline(never)]
+pub fn deep(v: Vec<Vec<String>>) {
+    drop(v)
+}
+#[inline(never)]
 pub fn consume(v: Vec<u64>, result: u64) -> u64 {
     let _owner = v;
     result

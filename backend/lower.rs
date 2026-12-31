@@ -158,6 +158,12 @@ pub fn unit(tcx: TyCtxt<'_>) -> Result<crate::bridge::Unit, String> {
             {
                 let path = ty::print::with_no_trimmed_paths!(tcx.def_path_str(did));
                 if let ty::InstanceKind::Shim(ty::ShimKind::DropGlue(_, Some(t))) = instance.def {
+                    // The generated buffer loop consumes the corresponding slice glue.
+                    let t = if let ty::Slice(element) = t.kind() {
+                        element
+                    } else {
+                        t
+                    };
                     if let ty::Adt(d, _) = t.kind() {
                         if !d.did().is_local()
                             && matches!(
