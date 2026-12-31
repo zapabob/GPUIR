@@ -290,7 +290,11 @@ int main() {
             if ((op==40 || op==42 || op==43 || op==48) && (s[6]>4 || s[7]>=n)) return 1;
             if (op>=41 && op<=44 && s[6]>=3) return 1;
             if ((op==38 || (op>=40 && op<=53)) && s[0]!=op) return 1;
-            if (op>=54 && ((s[0]&~256u)!=op || (op>=56 && s[3]!=255))) return 1;
+            if (op>=54) {
+                const unsigned width=s[0]&~255u;
+                if (width!=0 && width!=256 && width!=0x800 && width!=0x1000) return 1;
+                if (op>=56 && s[3]!=255) return 1;
+            }
             if (((op>=25 && op<=28) || op==40 || op==52 || op==48 || (op>=42 && op<=45)) && ++sites>site_limit) return 1;
             if ((op==47 && s[6]>0x7fffff) || (op==48 && (s[4]>0x7fffff || s[5]>0x7fffff))) return 1;
             if (op==37 && (s[4]<5 || s[4]>8)) return 1;

@@ -23,7 +23,7 @@ fn check(dir: &Path, uuid: &str, name: &str, arch: &str) -> Result<()> {
         ("kernels", "backend", 5),
         ("recurrences", "recurrences", 5),
         ("scalars", "scalars", 40),
-        ("bits", "bits", 15),
+        ("bits", "bits", 52),
         ("conversions", "conversions", 16),
         ("records", "records", 5),
         ("layout", "layout", 3),

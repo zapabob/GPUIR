@@ -200,15 +200,26 @@ __device__ void scalar(Plan p,const unsigned* stream,unsigned* offsets,bool spil
                 imm(0);byte(frame?0xe8:0xe9);sites[site_count++]=size;imm(0);
                 continue;
             }
+            if ((op==1 || op==30) && (s[0]&0x1800)) {
+                // Canonicalise the low byte or word regardless of ABI padding.
+                if (op==30) byte(0x48);
+                emit(0x0f,(op==30?0xbe:0xb6)+unsigned((s[0]&0x1000)!=0),0xc0);
+                store_slot(d,0);continue;
+            }
             if (op>=54 && op<=60) {
-                const unsigned bits=wide?64:32;
+                const unsigned bits=(s[0]&0x800)?8:(s[0]&0x1000)?16:wide?64:32;
+                if (bits<32) emit(0x0f,bits==8?0xb6:0xb7,0xc0);
                 if (op<=55) {
                     load_slot(s[3],1,s+6);
                     if (wide) byte(0x48);
-                    emit(0xd3,op==54?0xc0:0xc8);
+                    if (bits==16) byte(0x66);
+                    emit(bits==8?0xd2:0xd3,op==54?0xc0:0xc8);
                 } else if (op==56) {
-                    if (wide) byte(0x48);
-                    emit(0x0f,0xc8);
+                    if (bits==16) emit(0x86,0xe0); // XCHG AL,AH
+                    if (bits>=32) {
+                        if (wide) byte(0x48);
+                        emit(0x0f,0xc8);
+                    }
                 } else if (op<=58) {
                     // BSF and BSR leave the destination undefined for zero.
                     // Select the sentinel before converting a reverse index.

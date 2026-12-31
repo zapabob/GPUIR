@@ -17,9 +17,9 @@ Build the Rust back end and CUDA generator from the same revision. The back end 
 
 ## Integer bit operations
 
-The scalar path recognises rustc intrinsics for left and right rotation, byte swapping, bit reversal, population count and leading and trailing zero counts on 32- and 64-bit integers. CUDA emits baseline x86-64 instructions. The generated code handles zero explicitly for bit scans and uses a fixed number of shifts for population count and bit reversal. It requires no optional POPCNT, LZCNT or TZCNT instructions.
+The scalar path recognises rustc intrinsics for left and right rotation, byte swapping, bit reversal, population count and leading and trailing zero counts on 8-, 16-, 32- and 64-bit integers. CUDA emits baseline x86-64 instructions. The generated code clears unused bits in narrow arguments, handles zero explicitly for bit scans and uses a fixed number of shifts for population count and bit reversal. It requires no optional POPCNT, LZCNT or TZCNT instructions.
 
-The [examples](../examples/bits.rs) include a loop that feeds one operation into the next. The [differential tests](../tests/native/bits.rs) compare the generated functions with Rust's integer methods over 65,536 inputs, including zero, single-bit values, their complements and rotation counts beyond the word width.
+The [examples](../examples/bits.rs) include a loop that feeds one operation into the next. The [differential tests](../tests/native/bits.rs) cover every signed and unsigned byte and 16-bit value, including widening after reversal and truncation before rotation. For 32- and 64-bit integers they compare 65,536 inputs with Rust's integer methods, including zero, single-bit values, their complements and rotation counts beyond the word width.
 
 ## Rust results and error handling
 

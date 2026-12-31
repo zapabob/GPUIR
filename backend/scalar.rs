@@ -41,6 +41,16 @@ pub(crate) fn flags(t: ty::Ty<'_>) -> Option<u32> {
     })
 }
 
+// Narrow scalar slots carry the low bits. Widening casts consult the
+// original Rust type for signedness, independently of the memory ABI.
+fn scalar_mode(t: ty::Ty<'_>) -> Option<u32> {
+    match t.kind() {
+        ty::Int(ty::IntTy::I8) => Some(0x800),
+        ty::Int(ty::IntTy::I16) => Some(0x1000),
+        _ => flags(t),
+    }
+}
+
 pub(crate) fn memory_width(t: ty::Ty<'_>) -> Option<u32> {
     Some(match flags(t)? {
         0x800 => 48,
@@ -811,9 +821,6 @@ fn translate<'tcx>(
         if (pair(body, i)) || (i > body.arg_count && decl.ty.is_never()) {
             continue;
         }
-        if i <= body.arg_count && flags(decl.ty).is_some_and(|m| m >= 0x800) {
-            return None;
-        }
         if let ty::Ref(_, t, m) = decl.ty.kind() {
             if i == 0 || (i > body.arg_count && m.is_mut()) || t.is_bool() {
                 return None;
@@ -831,7 +838,7 @@ fn translate<'tcx>(
             // Optimised Range::next can retain a Some payload without a tag test.
             continue;
         } else {
-            flags(word_base(tcx, decl.ty))?;
+            scalar_mode(word_base(tcx, decl.ty))?;
         }
     }
     if dropping {
@@ -840,7 +847,7 @@ fn translate<'tcx>(
         };
         crate::cleanup::element(tcx, record)?;
     }
-    let mode = |x: &Operand<'tcx>| flags(word_base(tcx, x.ty(&body.local_decls, tcx)));
+    let mode = |x: &Operand<'tcx>| scalar_mode(word_base(tcx, x.ty(&body.local_decls, tcx)));
     let place = |p: Place<'tcx>| {
         let i = p.local.index();
         match p.projection[..] {
@@ -991,6 +998,8 @@ fn translate<'tcx>(
     for a in body.args_iter() {
         if body.local_decls[a].ty.is_bool() || tagged_arg(a.index()) {
             emit(5, a.index() as u32, (a.index() as u32, 0), (255, 1));
+        } else if let Some(width @ (0x800 | 0x1000)) = scalar_mode(body.local_decls[a].ty) {
+            emit(1 | width, a.index() as u32, (a.index() as u32, 0), zero);
         }
     }
     let mut protected = false;
@@ -1202,15 +1211,28 @@ fn translate<'tcx>(
                 }
                 Rvalue::Use(x, _) => emit(1 | mode(x)?, d, value(x)?, zero),
                 Rvalue::Cast(CastKind::IntToInt, x, t) => {
-                    if flags(*t)? >= 0x800 {
-                        return None;
+                    let src = mode(x)?;
+                    let dst = scalar_mode(*t)?;
+                    if src >= 0x800
+                        && matches!(x.ty(&body.local_decls, tcx).kind(), ty::Int(_))
+                        && (dst < 0x800 || dst > src)
+                    {
+                        emit(30 | src, d, value(x)?, zero);
+                        if dst == 0x1000 {
+                            emit(1 | dst, d, (d, 0), zero);
+                        }
+                        continue;
                     }
-                    let sign_extend = mode(x)? == 0x200 && flags(*t)? & 0x100 != 0;
+                    if dst >= 0x800 {
+                        emit(1 | dst, d, value(x)?, zero);
+                        continue;
+                    }
+                    let sign_extend = src == 0x200 && dst & 0x100 != 0;
                     emit(
                         if sign_extend {
                             30
                         } else {
-                            1 | (mode(x)? & flags(*t)? & 0x100)
+                            1 | (src & dst & 0x100)
                         },
                         d,
                         value(x)?,
@@ -1329,7 +1351,7 @@ fn translate<'tcx>(
                 let code = bit_intrinsic(tcx, did)?;
                 let x = &args.first()?.node;
                 let ty = x.ty(&body.local_decls, tcx);
-                if !ty.is_integral() || flags(ty)? > 0x300 {
+                if !ty.is_integral() {
                     return None;
                 }
                 let count = match (code, args.len()) {
@@ -1340,7 +1362,7 @@ fn translate<'tcx>(
                     _ => return None,
                 };
                 emit(
-                    code | (flags(ty)? & 256),
+                    code | (scalar_mode(ty)? & 0x1900),
                     slot(*destination)?,
                     value(x)?,
                     count,
@@ -1677,7 +1699,7 @@ fn translate<'tcx>(
                     }
                 } else {
                     emit(
-                        22 | flags(word_base(tcx, body.return_ty()))?,
+                        22 | scalar_mode(word_base(tcx, body.return_ty()))?,
                         0,
                         (0, 0),
                         zero,

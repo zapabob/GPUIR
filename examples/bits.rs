@@ -1,5 +1,57 @@
 #![no_std]
 
+macro_rules! narrow {
+    ($module:ident, $t:ty) => {
+        pub mod $module {
+            #[inline(never)]
+            pub fn left(x: $t, k: u32) -> $t {
+                x.rotate_left(k)
+            }
+            #[inline(never)]
+            pub fn right(x: $t, k: u32) -> $t {
+                x.rotate_right(k)
+            }
+            #[inline(never)]
+            pub fn swap(x: $t) -> $t {
+                x.swap_bytes()
+            }
+            #[inline(never)]
+            pub fn reverse(x: $t) -> $t {
+                x.reverse_bits()
+            }
+            #[inline(never)]
+            pub fn leading(x: $t) -> u32 {
+                x.leading_zeros()
+            }
+            #[inline(never)]
+            pub fn trailing(x: $t) -> u32 {
+                x.trailing_zeros()
+            }
+            #[inline(never)]
+            pub fn ones(x: $t) -> u32 {
+                x.count_ones()
+            }
+            #[inline(never)]
+            pub fn widen(x: $t) -> i64 {
+                x.reverse_bits() as i64
+            }
+            #[inline(never)]
+            pub fn truncate(x: u64) -> $t {
+                (x as $t).rotate_left(3)
+            }
+        }
+    };
+}
+narrow!(byte, u8);
+narrow!(signed_byte, i8);
+narrow!(word, u16);
+narrow!(signed_word, i16);
+
+#[inline(never)]
+pub fn extend_byte(x: i8) -> u32 {
+    (x as u16).count_ones()
+}
+
 #[inline(never)]
 pub fn rotate_left32(x: u32, k: u32) -> u32 {
     x.rotate_left(k)
