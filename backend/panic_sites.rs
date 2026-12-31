@@ -195,40 +195,42 @@ impl Sites {
         first: u32,
     ) -> io::Result<()> {
         for (offset, kind) in std::mem::take(&mut self.runtime) {
-            let name = match kind {
-                0 | 1 => rustc_symbol_mangling::mangle_internal_symbol(
-                    tcx,
-                    if kind == 0 {
-                        "__rust_no_alloc_shim_is_unstable_v2"
-                    } else {
-                        "__rust_alloc"
-                    },
-                )
-                .to_string(),
-                2 => {
-                    let mut did = tcx
-                        .crates(())
-                        .iter()
-                        .find(|&&c| tcx.crate_name(c).as_str() == "alloc")
-                        .ok_or(Error::other("missing alloc crate"))?
-                        .as_def_id();
-                    for part in ["raw_vec", "handle_error"] {
-                        did = tcx
-                            .module_children(did)
+            let name =
+                match kind {
+                    0 | 1 => rustc_symbol_mangling::mangle_internal_symbol(
+                        tcx,
+                        if kind == 0 {
+                            "__rust_no_alloc_shim_is_unstable_v2"
+                        } else {
+                            "__rust_alloc"
+                        },
+                    )
+                    .to_string(),
+                    2 => {
+                        let mut did = tcx
+                            .crates(())
                             .iter()
-                            .find(|c| c.ident.name.as_str() == part)
-                            .and_then(|c| c.res.opt_def_id())
-                            .ok_or(Error::other("missing allocation error handler"))?;
+                            .find(|&&c| tcx.crate_name(c).as_str() == "alloc")
+                            .ok_or(Error::other("missing alloc crate"))?
+                            .as_def_id();
+                        for part in ["raw_vec", "handle_error"] {
+                            did = tcx
+                                .module_children(did)
+                                .iter()
+                                .find(|c| c.ident.name.as_str() == part)
+                                .and_then(|c| c.res.opt_def_id())
+                                .ok_or(Error::other("missing allocation error handler"))?;
+                        }
+                        tcx.symbol_name(ty::Instance::mono(tcx, did))
+                            .name
+                            .to_string()
                     }
-                    tcx.symbol_name(ty::Instance::mono(tcx, did))
-                        .name
-                        .to_string()
-                }
-                3 => {
-                    rustc_symbol_mangling::mangle_internal_symbol(tcx, "__rust_dealloc").to_string()
-                }
-                _ => return Err(Error::other("invalid runtime symbol")),
-            };
+                    3 => rustc_symbol_mangling::mangle_internal_symbol(tcx, "__rust_dealloc")
+                        .to_string(),
+                    4 => rustc_symbol_mangling::mangle_internal_symbol(tcx, "__rust_realloc")
+                        .to_string(),
+                    _ => return Err(Error::other("invalid runtime symbol")),
+                };
             let target = self.external(name, first, strings);
             self.calls.push([offset, target]);
         }

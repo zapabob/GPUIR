@@ -149,6 +149,15 @@ __device__ void scalar(Plan p,const unsigned* stream,unsigned* offsets,bool spil
                 continue;
             }
             load_slot(s[2],0,s+4);
+            if (op==53) {
+                // Store a primitive through a computed address, without
+                // extending a narrow element into the following slot.
+                load_slot(s[3],1,s+6);
+                if (d==8) byte(0x48);
+                if (d==2) byte(0x66);
+                emit(d==1?0x88:0x89,0x08);
+                continue;
+            }
             if (op==47) {emit(0x48,0x8b,0x80);imm(s[6]);store_slot(d,0);continue;}
             if (op==41) {emit(0x48,0x89,0x44,0x24,96+8*s[6]);continue;}
             if (op==39) {

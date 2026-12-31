@@ -266,11 +266,12 @@ int main() {
         for (unsigned i=0;i<p.a;i++) {
             const unsigned* s=words.data()+p.op+i*8;
             unsigned op=s[0]&255;
-            if ((s[0]&0xffff)>0x10ff || op>52 || (op==29 && s[6]>8)) return 1;
+            if ((s[0]&0xffff)>0x10ff || op>53 || (op==29 && s[6]>8)) return 1;
+            if (op==53 && s[1]!=1 && s[1]!=2 && s[1]!=4 && s[1]!=8) return 1;
             // Only the pinned Rust allocation runtime may be called here.
             if (op==52) {
-                constexpr unsigned arity[]={0,2,2,3}; // shim, alloc, handle_error, dealloc
-                if (!i || s[7]>=4 || s[6]!=arity[s[7]]) return 1;
+                constexpr unsigned arity[]={0,2,2,3,4}; // shim, alloc, handle_error, dealloc, realloc
+                if (!i || s[7]>=5 || s[6]!=arity[s[7]]) return 1;
             }
             if (op==51) {
                 // A literal owns exactly its following data records. Reject

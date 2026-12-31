@@ -39,7 +39,9 @@ The [capacity examples](../examples/capacity.rs) return a fresh `Vec<T>` from `V
 
 The [buffer release examples](../examples/release_buffers.rs) drop strings and vectors, including `Vec<String>`, `Vec<Vec<u64>>` and `Vec<Vec<String>>`. Each vector must use Rust's `Global` allocator. The generated loop visits initialised elements in order, releases their buffers and then releases the enclosing allocation. The loop uses the length to count elements and the capacity to calculate the allocation size. Empty vectors with reserved capacity still own memory.
 
-This path supports nested buffers ending in elements that need no destructor. The [negative test](../tests/native/unsupported_owned.rs) rejects `Vec<Arc<u64>>`, which requires reference counting. Custom destructors and unwinding through element destruction remain unsupported on this path. Growth still takes place in the caller.
+This path supports nested buffers ending in elements that need no destructor. The [negative test](../tests/native/unsupported_owned.rs) rejects `Vec<Arc<u64>>`, which requires reference counting. Custom destructors and unwinding through element destruction remain unsupported on this path.
+
+The [growth examples](../examples/growth.rs) append one integer to a borrowed vector using `Vec::push`. The back end recognises a direct call to the pinned compiler's `push_mut` with an unused result. CUDA emits the Win64 instructions for both the fast path and the growth path, including any exported `RawVec::grow_one` helper. The generated code calls the host Rust allocator only when the vector is full. The [caller](../tests/native/growth.rs) compares contents and capacity with ordinary Rust after every push, checks that spare capacity preserves the pointer and forces a reallocation failure in a child process. This does not yet cover arbitrary element types or pushes embedded in larger functions.
 
 ## Limits of direct generation
 

@@ -95,6 +95,24 @@ pub fn unit(tcx: TyCtxt<'_>) -> Result<crate::bridge::Unit, String> {
                 return Err("static or global assembly".into());
             };
             let did = instance.def_id();
+            if strict
+                && !did.is_local()
+                && matches!(data.linkage, rustc_attr_ir::Linkage::External)
+                && tcx.crate_name(did.krate).as_str() == "alloc"
+            {
+                let path = ty::print::with_no_trimmed_paths!(tcx.def_path_str(did));
+                if path != "alloc::raw_vec::RawVec::<T, A>::grow_one" {
+                    return Err(format!("unsupported external helper {path}"));
+                }
+                let plan = crate::aggregate::grow_one(tcx, *instance)
+                    .ok_or("unsupported RawVec layout")?;
+                let name = tcx.symbol_name(*instance).name.to_string();
+                if !names.insert(name.clone()) {
+                    return Err("duplicate growth symbol".into());
+                }
+                programs.push((name, plan));
+                continue;
+            }
             if native_split {
                 let path = rustc_middle::ty::print::with_no_trimmed_paths!(tcx.def_path_str(did));
                 missing.remove(&path);
@@ -183,6 +201,12 @@ pub fn unit(tcx: TyCtxt<'_>) -> Result<crate::bridge::Unit, String> {
                     path.as_str(),
                     "alloc::raw_vec::RawVecInner::<A>::with_capacity_in"
                         | "alloc::raw_vec::RawVecInner::<A>::try_allocate_in"
+                        | "alloc::raw_vec::RawVecInner::<A>::finish_grow"
+                        | "alloc::raw_vec::RawVecInner::<A>::grow_amortized"
+                        | "alloc::raw_vec::RawVec::<T, A>::grow_one"
+                        | "alloc::vec::Vec::<T, A>::push_mut"
+                        | "alloc::alloc::Global::grow_impl_runtime"
+                        | "<alloc::alloc::Global as core::alloc::Allocator>::grow"
                         | "alloc::raw_vec::RawVecInner::<A>::deallocate"
                         | "alloc::raw_vec::RawVecInner::<A>::current_memory"
                         | "<alloc::raw_vec::RawVec<T, A> as core::ops::Drop>::drop"
@@ -222,10 +246,21 @@ pub fn unit(tcx: TyCtxt<'_>) -> Result<crate::bridge::Unit, String> {
                 .iter()
                 .any(|a| matches!(a.mode, PassMode::Indirect { .. } | PassMode::Cast { .. }));
             let aggregate = strict && sig.abi() == ExternAbi::Rust && indirect_or_cast;
+            let unit_push = strict
+                && sig.abi() == ExternAbi::Rust
+                && !aggregate
+                && !destructor
+                && matches!(abi.ret.mode, PassMode::Ignore)
+                && abi.args.len() == 2
+                && abi
+                    .args
+                    .iter()
+                    .all(|a| matches!(a.mode, PassMode::Direct(_)));
             if !matches!(sig.abi(), ExternAbi::C { unwind: false } | ExternAbi::Rust)
                 || sig.c_variadic()
                 || !(matches!(abi.ret.mode, PassMode::Direct(_) | PassMode::Pair(..))
                     || destructor && matches!(abi.ret.mode, PassMode::Ignore)
+                    || unit_push
                     || aggregate)
                 || (!aggregate
                     && abi
@@ -253,6 +288,12 @@ pub fn unit(tcx: TyCtxt<'_>) -> Result<crate::bridge::Unit, String> {
             };
             if !names.insert(name.clone()) {
                 return Err("repeated codegen symbol".into());
+            }
+            if unit_push {
+                let plan = crate::aggregate::push(tcx, body)
+                    .ok_or_else(|| format!("{name}: unsupported unit-returning MIR"))?;
+                programs.push((name, plan));
+                continue;
             }
             if aggregate {
                 let modes = std::iter::once(&abi.ret.mode)
