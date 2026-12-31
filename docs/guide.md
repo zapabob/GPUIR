@@ -41,7 +41,9 @@ The [buffer release examples](../examples/release_buffers.rs) drop strings and v
 
 Nested buffers may end in plain elements or [local types with a supported Drop implementation](../examples/drop_items.rs). For the latter, the generated loop passes the address of each initialised element to its destructor in index order. The buffer remains allocated until the loop finishes. This also applies when a capacity panic unwinds through an owner of such a buffer.
 
-The supported element is an unpacked local struct with a single `&mut u32` or `&mut u64` field. Its destructor must compile as a single returning block of supported operations in the same unit. The [caller](../tests/native/drop_items.rs) checks empty allocations, spare capacity, nested vectors and a caught capacity panic. [Panicking element destructors](../tests/native/unsupported_item_drop.rs) and [reference-counted elements](../tests/native/unsupported_owned.rs) remain unsupported.
+The supported element is an unpacked local struct with one `&mut u32` or `&mut u64` field. It may also hold read-only `u32`, `u64`, `i32` and `i64` fields. The compiler uses rustc's physical offsets to load those integers before following the reference. Stack guards still fit in one pointer. The [caller](../tests/native/drop_items.rs) checks empty allocations, spare capacity, nested vectors and a caught capacity panic.
+
+The [control-flow examples](../examples/drop_flow.rs) use a loop, a conditional update and a multiway match inside `Drop`. The method must be available in the same compilation unit. Supported MIR terminators are jumps, integer switches and returns. Calls, assertions and cleanup blocks within the destructor are rejected. The [tests](../tests/native/drop_flow.rs) also exercise a Rust `fn()` callback that returns normally or unwinds through a guard. [Panicking element destructors](../tests/native/unsupported_item_drop.rs) and [reference-counted elements](../tests/native/unsupported_owned.rs) remain unsupported.
 
 The [growth examples](../examples/growth.rs) append integers, floating-point values, arrays, tuples and records to borrowed vectors. For an aggregate, the generated stores follow rustc’s field offsets and leave padding untouched. The back end lowers each supported `push_mut` call in the MIR control flow. A function can append twice, choose between two vectors or append in a loop and return the final length. Each call reads the current pointer and capacity, so the next iteration sees any reallocation. CUDA emits Win64 code for the write, the growth path and any exported `RawVec::grow_one` helper. The host Rust allocator runs only when the vector is full.
 
@@ -145,6 +147,7 @@ Export requires a single concrete coroutine with one to three owned `u32` inputs
 | [Capacity](../tests/native/capacity.rs) | Constant and variable capacities, over-aligned elements, allocator calls, forced allocation failure and overflow panics |
 | [Calls](../tests/native/callbacks.rs) | Recursion, function pointers, virtual dispatch and a panic crossing 64 recursive frames |
 | [Destructors](../tests/native/guards.rs) | Up to three live guards, normal return and six unwind paths |
+| [Destructor control flow](../tests/native/drop_flow.rs) | Mixed-width fields, loops, branching and unit-returning callbacks |
 | [Futures](../tests/native/futures.rs) | 65,536 inputs, two suspension points, wake counts, cancellation and cleanup after a panic |
 | [Object layout](../bench/layout.rs) | Code alignment and symbol names for 8,193 functions, checked against a serial implementation |
 

@@ -669,19 +669,23 @@ pub fn destructor<'tcx>(
     targets: &[String],
 ) -> Option<Vec<u32>> {
     if body.arg_count != 1
-        || body.basic_blocks.len() != 1
         || !body.return_ty().is_unit()
-        || !matches!(
-            body.basic_blocks[START_BLOCK].terminator.kind,
-            TerminatorKind::Return
-        )
+        || body.basic_blocks.iter().any(|bb| {
+            bb.is_cleanup
+                || !matches!(
+                    bb.terminator.kind,
+                    TerminatorKind::Return
+                        | TerminatorKind::Goto { .. }
+                        | TerminatorKind::SwitchInt { .. }
+                )
+        })
+        || !body
+            .basic_blocks
+            .iter()
+            .any(|bb| matches!(bb.terminator.kind, TerminatorKind::Return))
     {
         return None;
     }
-    let ty::Ref(_, record, _) = body.local_decls[Local::from_usize(1)].ty.kind() else {
-        return None;
-    };
-    crate::cleanup::method(tcx, record)?;
     translate(tcx, body, 0, targets, true, &[None; 5])
 }
 fn translate<'tcx>(
@@ -742,7 +746,7 @@ fn translate<'tcx>(
     let mut guards = Vec::new();
     let mut aliases = [false; 64];
     for (i, decl) in body.local_decls.iter().enumerate() {
-        if ((dropping || return_tag.is_some()) && i == 0) || tagged_arg(i) {
+        if ((body.return_ty().is_unit() || return_tag.is_some()) && i == 0) || tagged_arg(i) {
             continue;
         }
         if i > body.arg_count && residual(tcx, decl.ty) {
@@ -827,6 +831,43 @@ fn translate<'tcx>(
             flags(word_base(tcx, decl.ty))?;
         }
     }
+    // Cache immutable integer fields before replacing the receiver home
+    // with its mutable reference. Back edges skip this entry sequence.
+    let mut fields = Vec::new();
+    let mut reference = None;
+    if dropping {
+        let ty::Ref(_, record, _) = body.local_decls[Local::from_usize(1)].ty.kind() else {
+            return None;
+        };
+        let (_, index) = crate::cleanup::element(tcx, record)?;
+        let ty::Adt(def, _) = record.kind() else {
+            return None;
+        };
+        let layout = tcx
+            .layout_of(ty::TypingEnv::fully_monomorphized().as_query_input(record))
+            .ok()?;
+        let cx = ty::layout::LayoutCx::new(tcx, ty::TypingEnv::fully_monomorphized());
+        for i in 0..def.non_enum_variant().fields.len() {
+            let offset = layout.fields.offset(i).bytes();
+            if offset > 0x7fffff {
+                return None;
+            }
+            let base = 0x80000001 | (offset as u32) << 8;
+            if i == index {
+                reference = Some((index, base | 32));
+                fields.push(None);
+            } else {
+                if locals >= 60 {
+                    return None;
+                }
+                fields.push(Some((
+                    locals,
+                    base | memory_width(layout.field(&cx, i).ty)?,
+                )));
+                locals += 1;
+            }
+        }
+    }
     let mode = |x: &Operand<'tcx>| flags(word_base(tcx, x.ty(&body.local_decls, tcx)));
     let place = |p: Place<'tcx>| {
         let i = p.local.index();
@@ -862,6 +903,9 @@ fn translate<'tcx>(
                 } else {
                     64 - i as u32
                 })
+            }
+            [ProjectionElem::Deref, ProjectionElem::Field(field, _)] if dropping && i == 1 => {
+                Some(fields.get(field.index())?.as_ref()?.0)
             }
             [ProjectionElem::Deref, ProjectionElem::Field(field, t)]
                 if i > 0 && i <= body.arg_count =>
@@ -971,7 +1015,10 @@ fn translate<'tcx>(
         }
     }
     if dropping {
-        emit(257, 1, (0x80000021, 0), zero);
+        for &(slot, source) in fields.iter().flatten() {
+            emit(257, slot, (source, 0), zero);
+        }
+        emit(257, 1, (reference?.1, 0), zero);
     }
     let mut protected = false;
     let mut needs_handler = false;
@@ -1048,18 +1095,21 @@ fn translate<'tcx>(
                 | StatementKind::Nop => continue,
                 _ => return None,
             };
-            if dropping
+            if body.return_ty().is_unit()
                 && pair.0.as_local() == Some(RETURN_PLACE)
                 && matches!(pair.1, Rvalue::Use(Operand::Constant(_), _))
             {
                 continue;
+            }
+            if dropping && pair.0.local.index() == 1 {
+                return None;
             }
             if dropping && pair.0.as_local().is_some_and(|l| aliases[l.index()]) {
                 let Rvalue::Use(Operand::Copy(src) | Operand::Move(src), _) = &pair.1 else {
                     return None;
                 };
                 if src.local.index() != 1
-                    || !matches!(src.projection[..],[ProjectionElem::Deref,ProjectionElem::Field(f,_)] if f.index()==0)
+                    || !matches!(src.projection[..],[ProjectionElem::Deref,ProjectionElem::Field(f,_)] if f.index()==reference?.0)
                 {
                     return None;
                 }
@@ -1285,7 +1335,7 @@ fn translate<'tcx>(
                 emit(42, 0, zero, (255, (guards[index].1 << 32) | index as u64));
                 emit(20, target.index() as u32, zero, zero);
             }
-            TerminatorKind::Return if dropping => emit(22, 0, zero, zero),
+            TerminatorKind::Return if body.return_ty().is_unit() => emit(22, 0, zero, zero),
             TerminatorKind::Call {
                 func: Operand::Constant(f),
                 args,
@@ -1360,9 +1410,11 @@ fn translate<'tcx>(
                     || args.len() > 4
                     || args.len() != sig.inputs().len()
                     || sig
-                        .inputs_and_output
+                        .inputs()
                         .iter()
-                        .any(|t| !matches!(flags(t), Some(0 | 256 | 512 | 768)))
+                        .any(|t| !matches!(flags(*t), Some(0 | 256 | 512 | 768)))
+                    || !(sig.output().is_unit()
+                        || matches!(flags(sig.output()), Some(0 | 256 | 512 | 768)))
                 {
                     return None;
                 }

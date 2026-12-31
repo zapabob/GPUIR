@@ -139,9 +139,9 @@ pub fn unit(tcx: TyCtxt<'_>) -> Result<crate::bridge::Unit, String> {
             }
             if strict
                 && matches!(data.linkage, rustc_attr_ir::Linkage::Internal)
-                && matches!(instance.def,ty::InstanceKind::Shim(ty::ShimKind::DropGlue(_,Some(t))) if crate::cleanup::method(tcx,t).is_some())
+                && matches!(instance.def,ty::InstanceKind::Shim(ty::ShimKind::DropGlue(_,Some(t))) if crate::cleanup::element(tcx,t).is_some())
             {
-                // The only field is a reference. The direct method call exhausts the glue.
+                // No field needs destruction after the direct method call.
                 continue;
             }
             let destructor = strict
@@ -179,7 +179,7 @@ pub fn unit(tcx: TyCtxt<'_>) -> Result<crate::bridge::Unit, String> {
                 if let ty::InstanceKind::Shim(ty::ShimKind::DropGlue(_, Some(t))) = instance.def {
                     // The generated buffer loop consumes the corresponding slice glue.
                     let t = if let ty::Slice(element) = t.kind() {
-                        if crate::cleanup::method(tcx, element).is_some() {
+                        if crate::cleanup::element(tcx, element).is_some() {
                             allocation_helpers.push(path);
                             continue;
                         }
@@ -251,6 +251,14 @@ pub fn unit(tcx: TyCtxt<'_>) -> Result<crate::bridge::Unit, String> {
                 .iter()
                 .any(|a| matches!(a.mode, PassMode::Indirect { .. } | PassMode::Cast { .. }));
             let aggregate = strict && sig.abi() == ExternAbi::Rust && indirect_or_cast;
+            let unit_scalar = strict
+                && sig.abi() == ExternAbi::Rust
+                && matches!(abi.ret.mode, PassMode::Ignore)
+                && abi.ret.layout.ty.is_unit()
+                && abi
+                    .args
+                    .iter()
+                    .all(|a| matches!(a.mode, PassMode::Direct(_)));
             let unit_push = strict
                 && sig.abi() == ExternAbi::Rust
                 && !aggregate
@@ -270,6 +278,7 @@ pub fn unit(tcx: TyCtxt<'_>) -> Result<crate::bridge::Unit, String> {
                 || sig.c_variadic()
                 || !(matches!(abi.ret.mode, PassMode::Direct(_) | PassMode::Pair(..))
                     || destructor && matches!(abi.ret.mode, PassMode::Ignore)
+                    || unit_scalar
                     || unit_push
                     || aggregate)
                 || (!aggregate
@@ -339,6 +348,12 @@ pub fn unit(tcx: TyCtxt<'_>) -> Result<crate::bridge::Unit, String> {
             if destructor {
                 let plan = crate::scalar::destructor(tcx, body, &targets)
                     .ok_or("unsupported destructor body")?;
+                programs.push((name, plan));
+                continue;
+            }
+            if unit_scalar {
+                let plan = crate::scalar::lower(tcx, body, &targets)
+                    .ok_or("unsupported unit-returning MIR")?;
                 programs.push((name, plan));
                 continue;
             }
