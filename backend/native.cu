@@ -267,8 +267,8 @@ int main() {
         for (unsigned i=0;i<p.a;i++) {
             const unsigned* s=words.data()+p.op+i*8;
             unsigned op=s[0]&255;
-            if (op>60 || (op==29 && s[6]>8)) return 1;
-            const bool arithmetic=(op>=2 && op<=11) || (op>=13 && op<=18) || (op>=32 && op<=36);
+            if (op>62 || (op==29 && s[6]>8)) return 1;
+            const bool arithmetic=(op>=2 && op<=11) || (op>=13 && op<=18) || (op>=32 && op<=36) || op>=61;
             if (arithmetic && (s[0]&0x1800)) {
                 const unsigned width=s[0]&~0x2ffu;
                 if (width!=0x800 && width!=0x1000) return 1;
@@ -296,9 +296,9 @@ int main() {
             if (op>=41 && op<=44 && s[6]>=3) return 1;
             if ((op==38 || (op>=40 && op<=53)) && s[0]!=op) return 1;
             if (op>=54) {
-                const unsigned width=s[0]&~255u;
+                const unsigned width=s[0]&~(op>=61?0x2ffu:255u);
                 if (width!=0 && width!=256 && width!=0x800 && width!=0x1000) return 1;
-                if (op>=56 && s[3]!=255) return 1;
+                if (op>=56 && op<=60 && s[3]!=255) return 1;
             }
             if (((op>=25 && op<=28) || op==40 || op==52 || op==48 || (op>=42 && op<=45)) && ++sites>site_limit) return 1;
             if ((op==47 && s[6]>0x7fffff) || (op==48 && (s[4]>0x7fffff || s[5]>0x7fffff))) return 1;

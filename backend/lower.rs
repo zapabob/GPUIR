@@ -175,10 +175,12 @@ pub fn unit(tcx: TyCtxt<'_>) -> Result<crate::bridge::Unit, String> {
                 && matches!(data.linkage, rustc_attr_ir::Linkage::Internal)
                 && matches!(tcx.crate_name(did.krate).as_str(), "alloc" | "core")
             {
-                // Direct bit intrinsics become scalar instructions. No call to
+                // Direct integer intrinsics become scalar instructions. No call to
                 // the monomorphised fallback body remains in the object.
                 if matches!(tcx.def_kind(did), rustc_hir::def::DefKind::Fn)
-                    && crate::scalar::bit_intrinsic(tcx, did).is_some()
+                    && (crate::scalar::integer_intrinsic(tcx, did).is_some()
+                        || (tcx.intrinsic(did).is_some()
+                            && tcx.item_name(did).as_str() == "cold_path"))
                 {
                     continue;
                 }
@@ -228,7 +230,6 @@ pub fn unit(tcx: TyCtxt<'_>) -> Result<crate::bridge::Unit, String> {
                         | "<alloc::alloc::Global as core::alloc::Allocator>::allocate"
                         | "<alloc::alloc::Global as core::alloc::Allocator>::allocate_zeroed"
                         | "core::alloc::Layout::repeat_packed"
-                        | "core::intrinsics::cold_path"
                         | "core::intrinsics::is_val_statically_known"
                 ) {
                     allocation_helpers.push(path);

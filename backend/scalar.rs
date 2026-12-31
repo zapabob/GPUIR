@@ -13,7 +13,7 @@ pub fn required() -> bool {
     std::env::var("GPUIR_GPU_ONLY").as_deref() == Ok("1")
 }
 
-pub(crate) fn bit_intrinsic(tcx: TyCtxt<'_>, did: rustc_hir::def_id::DefId) -> Option<u32> {
+pub(crate) fn integer_intrinsic(tcx: TyCtxt<'_>, did: rustc_hir::def_id::DefId) -> Option<u32> {
     tcx.intrinsic(did)?;
     Some(match tcx.item_name(did).as_str() {
         "rotate_left" => 54,
@@ -23,6 +23,8 @@ pub(crate) fn bit_intrinsic(tcx: TyCtxt<'_>, did: rustc_hir::def_id::DefId) -> O
         "cttz" => 58,
         "ctpop" => 59,
         "bitreverse" => 60,
+        "saturating_add" => 61,
+        "saturating_sub" => 62,
         _ => return None,
     })
 }
@@ -1348,25 +1350,35 @@ fn translate<'tcx>(
                 let ty::FnDef(did, _) = f.const_.ty().kind() else {
                     return None;
                 };
-                let code = bit_intrinsic(tcx, did)?;
+                // The overflow arm of saturating_mul can carry a branch hint.
+                if tcx.item_name(did).as_str() == "cold_path"
+                    && args.is_empty()
+                    && destination.ty(&body.local_decls, tcx).ty.is_unit()
+                {
+                    emit(20, to.index() as u32, zero, zero);
+                    continue;
+                }
+                let code = integer_intrinsic(tcx, did)?;
                 let x = &args.first()?.node;
                 let ty = x.ty(&body.local_decls, tcx);
                 if !ty.is_integral() {
                     return None;
                 }
-                let count = match (code, args.len()) {
+                let mut width = scalar_mode(ty)? & 0x1900;
+                let rhs = match (code, args.len()) {
                     (54 | 55, 2) if args[1].node.ty(&body.local_decls, tcx) == tcx.types.u32 => {
                         value(&args[1].node)?
                     }
                     (56..=60, 1) => zero,
+                    (61 | 62, 2) if args[1].node.ty(&body.local_decls, tcx) == ty => {
+                        if matches!(ty.kind(), ty::Int(_)) {
+                            width |= 0x200;
+                        }
+                        value(&args[1].node)?
+                    }
                     _ => return None,
                 };
-                emit(
-                    code | (scalar_mode(ty)? & 0x1900),
-                    slot(*destination)?,
-                    value(x)?,
-                    count,
-                );
+                emit(code | width, slot(*destination)?, value(x)?, rhs);
                 emit(20, to.index() as u32, zero, zero);
             }
             TerminatorKind::Call {

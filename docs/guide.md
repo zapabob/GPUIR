@@ -27,6 +27,12 @@ For `u8`, `i8`, `u16` and `i16`, CUDA generates byte or word instructions to tes
 
 The [narrow arithmetic library](../examples/narrow.rs) is built with overflow checks enabled in the dual-device suite. Its [caller](../tests/native/narrow.rs) tests every pair of byte values and every 16-bit first operand with a varying second operand. It also compares caught panics and successful arithmetic with Rust's checked operations at the boundaries.
 
+## Saturating arithmetic
+
+For signed and unsigned 8-, 16-, 32- and 64-bit integers, including Win64 `usize` and `isize`, CUDA emits an addition or subtraction followed by a conditional move. Signed overflow selects the lower or upper bound according to the sign of the left operand. Unsigned addition clamps to the maximum and unsigned subtraction to zero. For multiplication the pinned rustc emits a checked product and a branch, which GPUIR lowers using the ordinary overflow instructions.
+
+The [saturating examples](../examples/saturating.rs) include chained operations. The [tests](../tests/native/saturating.rs) compare all byte pairs and a sample of wider pairs with Rust's integer methods, plus 100 boundary pairs per type.
+
 ## Rust results and error handling
 
 The back end accepts `Option<T>` and `Result<T, E>` arguments and return values with 32-bit and 64-bit integer payloads. For `Result<u64, i32>` and `Result<u32, i64>`, the pinned compiler passes a pointer. GPUIR uses rustc’s field offsets and reads only the active variant. Equal-width payloads use a register pair or the corresponding stack slots.
@@ -160,6 +166,7 @@ Export requires a single concrete coroutine with one to three owned `u32` inputs
 | [Scalars](../tests/native/scalars.rs) and [loops](../tests/native/backend.rs) | Arithmetic, floating-point comparisons, slice access, empty inputs and updates through mutable references |
 | [Integer bit operations](../tests/native/bits.rs) | Rotations, byte and bit reversal, zero counts, population count and loop-carried values |
 | [Narrow arithmetic](../tests/native/narrow.rs) | Signed and unsigned overflow flags, wrapping operations, shifts, comparisons and arithmetic panics |
+| [Saturating arithmetic](../tests/native/saturating.rs) | Addition, subtraction, multiplication and chained saturation across ten integer types |
 | [Aggregates](../tests/native/aggregates.rs) | Generic records, nested tuples, fixed arrays, explicit enum tags and selected two-variant layouts that use a spare field value |
 | [Strings and slices](../tests/native/literals.rs) | Literal and borrowed references, optional values, UTF-8 byte lengths and mutable slice returns |
 | [Ownership](../tests/native/owned.rs) | Existing string and vector buffers, replacement through a mutable reference, nested owners and caller-side destruction |

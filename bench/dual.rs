@@ -32,6 +32,7 @@ fn check(dir: &Path, uuid: &str, name: &str, arch: &str) -> Result<()> {
         ("checked", "checked", 3),
         ("integer_checks", "integer_checks", 8),
         ("narrow", "narrow", 70),
+        ("saturating", "saturating", 40),
         ("wide", "wide", 48),
         ("wide_flow", "wide_flow", 2),
         ("literals", "literals", 15),
@@ -282,6 +283,7 @@ fn check(dir: &Path, uuid: &str, name: &str, arch: &str) -> Result<()> {
             "checked" => "147 arithmetic",
             "integer_checks" => "558 signed",
             "narrow" => "65536 inputs per narrow type and 2730 checked cases passed",
+            "saturating" => "65636 saturating pairs per type across ten integer types passed",
             "conversions" => "65536 conversion cases and one caught conversion panic passed",
             _ => "65536",
         };

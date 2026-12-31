@@ -245,6 +245,31 @@ __device__ void scalar(Plan p,const unsigned* stream,unsigned* offsets,bool spil
             }
             const bool narrow=(s[0]&0x1800)!=0;
             const bool half=(s[0]&0x1000)!=0;
+            if (op==61 || op==62) {
+                load_slot(s[3],1,s+6);
+                if (sign) {
+                    // For either signed operation the left sign chooses the
+                    // endpoint. Adding its sign bit to MAX yields MIN modulo 2^N.
+                    const unsigned bit=wide?63:half?15:narrow?7:31;
+                    if (wide) byte(0x48);
+                    byte(0xba);imm(wide?0xffffffffu:(1u<<bit)-1);
+                    if (wide) imm(0x7fffffff);
+                    if (wide) byte(0x48);
+                    emit(0x0f,0xba,0xe0,bit);
+                    if (wide) byte(0x48);
+                    emit(0x83,0xd2,0);
+                } else {
+                    emit(0x31,0xd2);
+                    if (op==61) emit(0x48,0xff,0xca);
+                }
+                if (wide) byte(0x48);
+                if (half) byte(0x66);
+                emit((op==61?0x01:0x29)-unsigned(narrow && !half),0xc8);
+                if (wide) byte(0x48);
+                emit(0x0f,sign?0x40:0x42,0xc2);
+                if (narrow) emit(0x0f,half?0xb7:0xb6,0xc0);
+                store_slot(d,0);continue;
+            }
             if (op==32 || op==33) {
                 load_slot(s[3],1,s+6);
                 if (narrow) {
