@@ -41,7 +41,9 @@ The [buffer release examples](../examples/release_buffers.rs) drop strings and v
 
 This path supports nested buffers ending in elements that need no destructor. The [negative test](../tests/native/unsupported_owned.rs) rejects `Vec<Arc<u64>>`, which requires reference counting. Custom destructors and unwinding through element destruction remain unsupported on this path.
 
-The [growth examples](../examples/growth.rs) append one integer to a borrowed vector using `Vec::push`. The back end recognises a direct call to the pinned compiler's `push_mut` with an unused result. CUDA emits the Win64 instructions for both the fast path and the growth path, including any exported `RawVec::grow_one` helper. The generated code calls the host Rust allocator only when the vector is full. The [caller](../tests/native/growth.rs) compares contents and capacity with ordinary Rust after every push, checks that spare capacity preserves the pointer and forces a reallocation failure in a child process. This does not yet cover arbitrary element types or pushes embedded in larger functions.
+The [growth examples](../examples/growth.rs) append integers to borrowed vectors. The back end lowers each supported `push_mut` call in the MIR control flow. A function can append twice, choose between two vectors or append in a loop and return the final length. Each call reads the current pointer and capacity, so the next iteration sees any reallocation. CUDA emits Win64 code for the write, the growth path and any exported `RawVec::grow_one` helper. The host Rust allocator runs only when the vector is full.
+
+The [caller](../tests/native/growth.rs) checks contents, capacity, pointer stability and failed reallocation. The receiver must be a direct mutable vector argument using `Global`. Element types and surrounding MIR remain restricted. A call that needs local unwind cleanup is rejected.
 
 ## Limits of direct generation
 

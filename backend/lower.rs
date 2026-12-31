@@ -251,7 +251,10 @@ pub fn unit(tcx: TyCtxt<'_>) -> Result<crate::bridge::Unit, String> {
                 && !aggregate
                 && !destructor
                 && matches!(abi.ret.mode, PassMode::Ignore)
-                && abi.args.len() == 2
+                && abi
+                    .args
+                    .iter()
+                    .any(|arg| crate::aggregate::buffer_ref(tcx, arg.layout.ty).is_some())
                 && abi
                     .args
                     .iter()
@@ -289,13 +292,7 @@ pub fn unit(tcx: TyCtxt<'_>) -> Result<crate::bridge::Unit, String> {
             if !names.insert(name.clone()) {
                 return Err("repeated codegen symbol".into());
             }
-            if unit_push {
-                let plan = crate::aggregate::push(tcx, body)
-                    .ok_or_else(|| format!("{name}: unsupported unit-returning MIR"))?;
-                programs.push((name, plan));
-                continue;
-            }
-            if aggregate {
+            if aggregate || unit_push {
                 let modes = std::iter::once(&abi.ret.mode)
                     .chain(abi.args.iter().map(|a| &a.mode))
                     .collect::<Vec<_>>();

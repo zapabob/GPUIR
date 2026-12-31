@@ -37,6 +37,37 @@ fn check<T: Copy + Eq + std::fmt::Debug>(push: fn(&mut Vec<T>, T), value: fn(u64
         }
     }
 }
+fn flow() {
+    for i in 0..65536u64 {
+        let mut a = Vec::with_capacity((i % 9) as usize);
+        let mut b = Vec::with_capacity((i % 5) as usize);
+        let mut left = Vec::with_capacity(a.capacity());
+        let mut right = Vec::with_capacity(b.capacity());
+        let x = i.wrapping_mul(0x9e3779b97f4a7c15);
+        growth::pair(&mut a, x, !x);
+        left.push(x);
+        left.push(!x);
+        let pick = i % 2 == 0;
+        growth::branch(&mut a, &mut b, x, pick);
+        if pick {
+            right.push(x)
+        } else {
+            left.push(x)
+        }
+        left.push(77);
+        let n = i % 67;
+        for j in (1..=n).rev() {
+            left.push(j);
+        }
+        assert_eq!(growth::countdown(&mut a, n), left.len());
+        assert_eq!(
+            (a.capacity(), b.capacity()),
+            (left.capacity(), right.capacity())
+        );
+        assert_eq!(a, left);
+        assert_eq!(b, right);
+    }
+}
 fn main() {
     if std::env::args().nth(1).as_deref() == Some("fail") {
         std::alloc::set_alloc_error_hook(|l| {
@@ -60,5 +91,6 @@ fn main() {
     check(growth::short, |x| x as i16);
     check(growth::word, |x| x as u32);
     check(growth::wide, |x| x);
-    println!("65536 vector pushes and failed reallocation passed");
+    flow();
+    println!("65536 vector pushes, 65536 control flow cases and failed reallocation passed");
 }

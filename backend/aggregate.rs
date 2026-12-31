@@ -987,52 +987,22 @@ fn release<'t>(
     out.emit(20, target, ZERO, ZERO);
     Some(())
 }
-// Fuse only a direct push_mut whose returned reference is discarded.
-pub fn push<'t>(tcx: TyCtxt<'t>, b: &Body<'t>) -> Option<Vec<u32>> {
-    if b.arg_count != 2 || !b.return_ty().is_unit() || b.basic_blocks.len() != 2 {
-        return None;
-    }
-    let first = &b.basic_blocks[START_BLOCK];
-    let TerminatorKind::Call {
-        func,
-        args,
-        target: Some(end),
-        unwind: UnwindAction::Continue,
-        ..
-    } = &first.terminator.kind
-    else {
+fn push_layout<'t>(
+    tcx: TyCtxt<'t>,
+    func: ty::Ty<'t>,
+    receiver: ty::Ty<'t>,
+    input: ty::Ty<'t>,
+) -> Option<(u64, u64)> {
+    let ty::FnDef(did, _) = func.kind() else {
         return None;
     };
-    let ty::FnDef(did, _) = func.ty(&b.local_decls, tcx).kind() else {
-        return None;
-    };
-    if end.index() != 1
-        || args.len() != 2
-        || did.is_local()
+    if did.is_local()
         || ty::print::with_no_trimmed_paths!(tcx.def_path_str(did))
             != "alloc::vec::Vec::<T, A>::push_mut"
     {
         return None;
     }
-    for (i, arg) in args.iter().enumerate() {
-        if arg.node.place()?.as_local()?.index() != i + 1 {
-            return None;
-        }
-    }
-    let last = &b.basic_blocks[*end];
-    if !matches!(last.terminator.kind, TerminatorKind::Return) {
-        return None;
-    }
-    for s in first.statements.iter().chain(&last.statements) {
-        match &s.kind {
-            StatementKind::StorageLive(_) | StatementKind::StorageDead(_) => (),
-            StatementKind::Assign(a)
-                if a.0.as_local() == Some(RETURN_PLACE)
-                    && matches!(a.1, Rvalue::Use(Operand::Constant(_), _)) => {}
-            _ => return None,
-        }
-    }
-    let ty::Ref(_, vec, m) = b.local_decls[Local::from_usize(1)].ty.kind() else {
+    let ty::Ref(_, vec, m) = receiver.kind() else {
         return None;
     };
     let ty::Adt(def, params) = vec.kind() else {
@@ -1048,7 +1018,7 @@ pub fn push<'t>(tcx: TyCtxt<'t>, b: &Body<'t>) -> Option<Vec<u32>> {
         || allocator.did().krate != did.krate
         || ty::print::with_no_trimmed_paths!(tcx.def_path_str(allocator.did()))
             != "alloc::alloc::Global"
-        || elem != b.local_decls[Local::from_usize(2)].ty
+        || elem != input
         || !(elem.is_integral() || elem.is_bool() || elem.is_char())
     {
         return None;
@@ -1069,7 +1039,7 @@ pub fn push<'t>(tcx: TyCtxt<'t>, b: &Body<'t>) -> Option<Vec<u32>> {
     {
         return None;
     }
-    Some(push_plan(size, item.align.bytes(), true))
+    Some((size, item.align.bytes()))
 }
 
 // Rust may export a monomorphised RawVec helper from the rlib. Its
@@ -1107,65 +1077,92 @@ pub fn grow_one<'t>(tcx: TyCtxt<'t>, instance: ty::Instance<'t>) -> Option<Vec<u
     {
         return None;
     }
-    Some(push_plan(item.size.bytes(), item.align.bytes(), false))
-}
-fn push_plan(size: u64, align: u64, append: bool) -> Vec<u32> {
-    let mut s = Stream(vec![6, 0, if append { 2 } else { 1 }, 8, 0]);
-    let imm = |x| (255, x);
-    let cap = (5, 0);
-    let ptr = (6, 0);
-    let len = (7, 0);
-    let new_cap = (8, 0);
-    let bytes = (9, 0);
-    let tmp = (10, 0);
-    let minimum = if size == 1 { 8 } else { 4 };
+    let mut s = Stream(vec![6, 0, 1, 1, 0]);
     s.emit(0, 0, ZERO, ZERO);
-    for (dst, offset) in [(cap, 0), (ptr, 8)] {
-        s.emit(47, dst.0, (1, 0), imm(offset));
-    }
-    if append {
-        s.emit(47, len.0, (1, 0), imm(16));
-        s.emit(277, 1, len, cap);
-        s.emit(20, 6, ZERO, ZERO);
-    }
-    // A full vector doubles, with a minimum even for a small non-empty allocation.
-    s.emit(0, 1, ZERO, ZERO);
-    s.emit(258, new_cap.0, cap, cap);
-    s.emit(271, tmp.0, new_cap, imm(minimum));
-    s.emit(277, 2, tmp, ZERO);
-    s.emit(257, new_cap.0, imm(minimum), ZERO);
-    s.emit(0, 2, ZERO, ZERO);
-    s.emit(273, tmp.0, new_cap, imm(i64::MAX as u64 / size));
-    s.emit(277, 3, tmp, ZERO);
-    s.runtime(2, 0, &[ZERO, ZERO]);
-    s.emit(0, 3, ZERO, ZERO);
-    s.emit(260, bytes.0, new_cap, imm(size));
-    s.emit(277, 4, cap, ZERO);
-    s.emit(260, tmp.0, cap, imm(size));
-    s.runtime(4, ptr.0, &[ptr, tmp, imm(align), bytes]);
-    s.emit(20, 5, ZERO, ZERO);
-    s.emit(0, 4, ZERO, ZERO);
-    s.runtime(0, 0, &[]);
-    s.runtime(1, ptr.0, &[bytes, imm(align)]);
-    s.emit(0, 5, ZERO, ZERO);
-    // Publish the new descriptor only after a successful allocation.
-    let success = 7;
-    s.emit(270, tmp.0, ptr, ZERO);
-    s.emit(277, success, tmp, imm(1));
-    s.runtime(2, 0, &[imm(align), bytes]);
-    s.emit(0, success, ZERO, ZERO);
-    s.emit(257, 0x80000021, new_cap, ZERO);
-    s.emit(257, 0x80000821, ptr, ZERO);
-    s.emit(0, 6, ZERO, ZERO);
-    if append {
-        s.emit(260, tmp.0, len, imm(size));
-        s.emit(258, tmp.0, ptr, tmp);
-        s.emit(53, size as u32, tmp, (2, 0));
-        s.emit(258, 0x80001021, len, imm(1));
-    }
+    s.grow(
+        item.size.bytes(),
+        item.align.bytes(),
+        1,
+        None,
+        [5, 6, 7, 8, 9, 10],
+    )?;
     s.emit(22, 0, ZERO, ZERO);
     s.0[1] = ((s.0.len() - 5) / 8) as u32;
-    s.0
+    Some(s.0)
+}
+
+impl Stream {
+    // Each call site gets private labels. Reuse scratch slots across sites,
+    // since no scratch value is live when the next MIR block starts.
+    fn grow(
+        &mut self,
+        size: u64,
+        align: u64,
+        home: u32,
+        append: Option<(Value, u32)>,
+        scratch: [u32; 6],
+    ) -> Option<()> {
+        let s = self;
+        let imm = |x| (255, x);
+        let [cap, ptr, len, new_cap, bytes, tmp] = scratch.map(|r| (r, 0));
+        let [grow, clamped, valid, allocate, check, write, success] = [
+            s.label()?,
+            s.label()?,
+            s.label()?,
+            s.label()?,
+            s.label()?,
+            s.label()?,
+            s.label()?,
+        ];
+        let minimum = if size == 1 { 8 } else { 4 };
+
+        for (dst, offset) in [(cap, 0), (ptr, 8)] {
+            s.emit(47, dst.0, (home, 0), imm(offset));
+        }
+        if append.is_some() {
+            s.emit(47, len.0, (home, 0), imm(16));
+            s.emit(277, grow, len, cap);
+            s.emit(20, write, ZERO, ZERO);
+        }
+        // A full vector doubles, with a minimum even for a small non-empty allocation.
+        s.emit(0, grow, ZERO, ZERO);
+        s.emit(258, new_cap.0, cap, cap);
+        s.emit(271, tmp.0, new_cap, imm(minimum));
+        s.emit(277, clamped, tmp, ZERO);
+        s.emit(257, new_cap.0, imm(minimum), ZERO);
+        s.emit(0, clamped, ZERO, ZERO);
+        s.emit(273, tmp.0, new_cap, imm(i64::MAX as u64 / size));
+        s.emit(277, valid, tmp, ZERO);
+        s.runtime(2, tmp.0, &[ZERO, ZERO]);
+        s.emit(0, valid, ZERO, ZERO);
+        s.emit(260, bytes.0, new_cap, imm(size));
+        s.emit(277, allocate, cap, ZERO);
+        s.emit(260, tmp.0, cap, imm(size));
+        s.runtime(4, ptr.0, &[ptr, tmp, imm(align), bytes]);
+        s.emit(20, check, ZERO, ZERO);
+        s.emit(0, allocate, ZERO, ZERO);
+        s.runtime(0, tmp.0, &[]);
+        s.runtime(1, ptr.0, &[bytes, imm(align)]);
+        s.emit(0, check, ZERO, ZERO);
+        // Publish the new descriptor only after a successful allocation.
+
+        s.emit(270, tmp.0, ptr, ZERO);
+        s.emit(277, success, tmp, imm(1));
+        s.runtime(2, tmp.0, &[imm(align), bytes]);
+        s.emit(0, success, ZERO, ZERO);
+        s.emit(257, 0x80000020 | home, new_cap, ZERO);
+        s.emit(257, 0x80000820 | home, ptr, ZERO);
+        s.emit(0, write, ZERO, ZERO);
+        if let Some((input, dst)) = append {
+            s.emit(260, tmp.0, len, imm(size));
+            s.emit(258, tmp.0, ptr, tmp);
+            s.emit(53, size as u32, tmp, input);
+            s.emit(257, dst, tmp, ZERO);
+            s.emit(258, 0x80001020 | home, len, imm(1));
+        }
+
+        Some(())
+    }
 }
 pub fn lower<'t>(tcx: TyCtxt<'t>, b: &Body<'t>, modes: &[&PassMode]) -> Option<Vec<u32>> {
     if let Some(plan) = capacity(tcx, b, modes) {
@@ -1197,6 +1194,13 @@ pub fn lower<'t>(tcx: TyCtxt<'t>, b: &Body<'t>, modes: &[&PassMode]) -> Option<V
             vars.push(Node::default());
             continue;
         }
+        // Inlined Vec::push leaves a push_mut result even when unused.
+        // Keep its address in a local, without permitting arbitrary dereferences.
+        if i>b.arg_count && matches!(decl.ty.kind(),ty::Ref(_,_,m) if m.is_mut())
+            && b.basic_blocks.iter().any(|bb| matches!(&bb.terminator.kind,TerminatorKind::Call{destination,..} if destination.as_local().is_some_and(|v|v.index()==i))) {
+            vars.push(Node{width:32,mode:256,slot:fresh()?,..Node::default()});
+            continue;
+        }
         if let Some(values) = constants[i].take() {
             vars.push(Node {
                 constants: Some(values),
@@ -1224,7 +1228,26 @@ pub fn lower<'t>(tcx: TyCtxt<'t>, b: &Body<'t>, modes: &[&PassMode]) -> Option<V
             }
         }
         let layout = tcx.layout_of(env.as_query_input(decl.ty)).ok()?;
-        let mut n = Node::layout(&cx, layout, 0, &mut budget)?;
+        // push copies the low bits unchanged. Signed narrow arithmetic still
+        // requires explicit extension and remains guarded by scalar::flags.
+        let mut n = match decl.ty.kind() {
+            ty::Int(ty::IntTy::I8 | ty::IntTy::I16) | ty::Char
+                if i > 0 && matches!(modes.get(i), Some(PassMode::Direct(_))) =>
+            {
+                let (width, mode) = match layout.size.bytes() {
+                    1 => (48, 0x800),
+                    2 => (64, 0x1000),
+                    4 => (16, 0),
+                    _ => return None,
+                };
+                Node {
+                    width,
+                    mode,
+                    ..Node::default()
+                }
+            }
+            _ => Node::layout(&cx, layout, 0, &mut budget)?,
+        };
         match modes.get(i).copied() {
             Some(PassMode::Cast {
                 pad_i32_count: 0,
@@ -1319,6 +1342,7 @@ pub fn lower<'t>(tcx: TyCtxt<'t>, b: &Body<'t>, modes: &[&PassMode]) -> Option<V
         }
         vars.push(n);
     }
+    let mut scratch = None;
     out.0[2] |= argc;
     for (id, bb) in b.basic_blocks.iter().enumerate() {
         out.emit(0, id as u32, ZERO, ZERO);
@@ -1455,6 +1479,34 @@ pub fn lower<'t>(tcx: TyCtxt<'t>, b: &Body<'t>, modes: &[&PassMode]) -> Option<V
             }
         }
         match &bb.terminator.kind {
+            TerminatorKind::Call {
+                func,
+                args,
+                destination,
+                target: Some(target),
+                unwind: UnwindAction::Continue,
+                ..
+            } if args.len() == 2 => {
+                let receiver = args[0].node.place()?.as_local()?;
+                let owner = vars.get(receiver.index())?;
+                if !owner.borrowed {
+                    return None;
+                }
+                let home = owner.fields.get(1)?.slot & 15;
+                let (size, align) = push_layout(
+                    tcx,
+                    func.ty(&b.local_decls, tcx),
+                    b.local_decls[receiver].ty,
+                    args[1].node.ty(&b.local_decls, tcx),
+                )?;
+                let input = value(&vars, &args[1].node)?;
+                let dst = place(&vars, *destination)?.scalar()?;
+                if scratch.is_none() {
+                    scratch = Some([fresh()?, fresh()?, fresh()?, fresh()?, fresh()?, fresh()?]);
+                }
+                out.grow(size, align, home, Some((input, dst)), scratch?)?;
+                out.emit(20, target.index() as u32, ZERO, ZERO);
+            }
             TerminatorKind::Unreachable => out.emit(50, 0, ZERO, ZERO),
             TerminatorKind::Drop {
                 place: p, target, ..
