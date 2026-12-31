@@ -38,7 +38,59 @@ fn send(uuid: &str, words: impl Iterator<Item = u32>, expected: i32) -> Vec<u8> 
     out.stdout
 }
 
+fn check_records(uuid: &str) {
+    let counts: Vec<u32> = [0, 1, 48, 7, 47].into_iter().cycle().take(257).collect();
+    let n = counts.len() as u32;
+    let mut words = vec![0xc000_0000 | n];
+    for &count in &counts {
+        words.extend([6, count + 2, 0, 1, 0]);
+        words.extend(op(0, 0));
+        for _ in 0..count {
+            words.extend(op(40, 0));
+        }
+        words.extend(op(22, 0));
+    }
+    let raw = send(uuid, words.iter().copied(), 0);
+    let mut rest = raw.as_slice();
+    let mut expected = Vec::new();
+    let mut text = 0usize;
+    for count in counts {
+        let len = u32::from_le_bytes(rest[..4].try_into().unwrap()) as usize;
+        text += len.next_multiple_of(16);
+        expected.extend_from_slice(&rest[..4]);
+        let (code, tail) = rest[4..].split_at(len);
+        let (sites, next) = tail.split_at(4 + 4 * count as usize);
+        assert_eq!(sites[..4], count.to_le_bytes());
+        for bytes in sites[4..].chunks_exact(4) {
+            let offset = u32::from_le_bytes(bytes.try_into().unwrap()) as usize;
+            assert_eq!(code[offset - 1], 0xe8);
+        }
+        expected.extend_from_slice(sites);
+        rest = next;
+    }
+    assert!(rest.is_empty());
+    words[0] = 0xe000_0000 | n;
+    for i in 0..n - 1 {
+        words.extend([
+            4,
+            u32::from_le_bytes(format!("f{i:03}").as_bytes().try_into().unwrap()),
+        ]);
+    }
+    // The last name puts the first record at an odd address.
+    words.push(12);
+    words.extend(
+        b"long_name_01"
+            .chunks_exact(4)
+            .map(|b| u32::from_le_bytes(b.try_into().unwrap())),
+    );
+    let image = send(uuid, words.into_iter(), 0);
+    assert_eq!(image[..4], (text as u32).to_le_bytes());
+    assert_eq!(image[4..8], 13u32.to_le_bytes());
+    assert_eq!(&image[8 + text + 18 * n as usize + 4 + 13..], expected);
+}
+
 pub fn check(uuid: &str) {
+    check_records(uuid);
     // Inline data must end exactly where the address-producing instruction
     // resumes. Truncated records must fail before any code is published.
     let mut text = op(51, 0);

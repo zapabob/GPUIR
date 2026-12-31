@@ -211,7 +211,7 @@ int main() {
     n&=0x3fffffffu;
     if (!n || n>65535) return 1;
     std::vector<Plan> input(n);
-    std::vector<Code> output(n);
+    std::vector<Code> output(packed ? 0 : n);
     std::vector<unsigned> words;
     for (auto& p:input) {
         if (fread(&p,sizeof(Plan),1,stdin)!=1 || p.kind<1 || p.kind>8) return 1;
@@ -307,7 +307,7 @@ int main() {
     unsigned* stream=nullptr;
     std::vector<unsigned> offsets{0};
     std::vector<uint8_t> names, image;
-    Prefix total=0;
+    Prefix total{};
     if (packed) {
         for (unsigned i=0;i<n;i++) {
             unsigned len=0;
@@ -352,10 +352,7 @@ int main() {
             }
         }
         if (good && packed) {
-            good=layout(results,offsets,names,image,total) &&
-                ok(cudaMemcpy2D(output.data(),sizeof(Code),results,sizeof(Code),4,n,cudaMemcpyDeviceToHost)) &&
-                ok(cudaMemcpy2D(&output[0].site_count,sizeof(Code),&results[0].site_count,sizeof(Code),
-                                (1+site_limit)*sizeof(unsigned),n,cudaMemcpyDeviceToHost));
+            good=layout(results,offsets,names,image,total);
         } else if (good) {
             good=ok(cudaMemcpy(output.data(),results,n*sizeof(Code),cudaMemcpyDeviceToHost));
         }
@@ -364,26 +361,25 @@ int main() {
     if (results) cudaFree(results);
     cudaFree(plans);
     if (!good) return 2;
+    if (total.invalid) return 3;
     // Reject the entire batch before publishing a header or any earlier function.
     for (const auto& c:output) {
         if (c.site_count>site_limit || !c.size || c.size>code_limit) return 3;
-        if (!packed && c.size>sizeof(c.data) && size_t(c.start)+c.size>extra.size()) return 3;
+        if (c.size>sizeof(c.data) && size_t(c.start)+c.size>extra.size()) return 3;
     }
     if (object) {
         unsigned bytes=8+unsigned(image.size());
-        for (const auto& c:output) {
-            bytes+=8+4*c.site_count;
-        }
         if (fwrite(&bytes,4,1,stdout)!=1) return 4;
     }
     if (packed) {
-        if (fwrite(&total,sizeof(total),1,stdout)!=1 ||
+        const unsigned header[]={total.text,total.names};
+        if (fwrite(header,sizeof(header),1,stdout)!=1 ||
             fwrite(image.data(),1,image.size(),stdout)!=image.size()) return 4;
         fprintf(stderr,"GPUIR CUDA layout=%u\n",n);
     }
     for (const auto& c:output) {
         if (fwrite(&c.size,sizeof(c.size),1,stdout)!=1 ||
-            (!packed && fwrite(c.size>sizeof(c.data)?extra.data()+c.start:c.data,1,c.size,stdout)!=c.size)) return 4;
+            (fwrite(c.size>sizeof(c.data)?extra.data()+c.start:c.data,1,c.size,stdout)!=c.size)) return 4;
         if (extended && (fwrite(&c.site_count,sizeof(unsigned),1,stdout)!=1 ||
             fwrite(c.sites,sizeof(unsigned),c.site_count,stdout)!=c.site_count)) return 4;
     }
