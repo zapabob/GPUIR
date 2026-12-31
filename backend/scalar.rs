@@ -668,24 +668,10 @@ pub fn destructor<'tcx>(
     body: &Body<'tcx>,
     targets: &[String],
 ) -> Option<Vec<u32>> {
-    if body.arg_count != 1
-        || !body.return_ty().is_unit()
-        || body.basic_blocks.iter().any(|bb| {
-            bb.is_cleanup
-                || !matches!(
-                    bb.terminator.kind,
-                    TerminatorKind::Return
-                        | TerminatorKind::Goto { .. }
-                        | TerminatorKind::SwitchInt { .. }
-                )
-        })
-        || !body
-            .basic_blocks
-            .iter()
-            .any(|bb| matches!(bb.terminator.kind, TerminatorKind::Return))
-    {
+    if body.arg_count != 1 || !body.return_ty().is_unit() {
         return None;
     }
+    crate::cleanup::non_unwinding(tcx, body, targets)?;
     translate(tcx, body, 0, targets, true, &[None; 5])
 }
 fn translate<'tcx>(
@@ -746,7 +732,10 @@ fn translate<'tcx>(
     let mut guards = Vec::new();
     let mut aliases = [false; 64];
     for (i, decl) in body.local_decls.iter().enumerate() {
-        if ((body.return_ty().is_unit() || return_tag.is_some()) && i == 0) || tagged_arg(i) {
+        if ((body.return_ty().is_unit() || return_tag.is_some()) && i == 0)
+            || tagged_arg(i)
+            || (i > body.arg_count && decl.ty.is_unit())
+        {
             continue;
         }
         if i > body.arg_count && residual(tcx, decl.ty) {
@@ -1466,26 +1455,21 @@ fn translate<'tcx>(
                         ty::EarlyBinder::bind(tcx, tcx.instance_mir(inst.def).clone()),
                     )
                     .ok()?;
-                if callee.arg_count != args.len()
-                    || callee
-                        .args_iter()
-                        .any(|a| flags(word_base(tcx, callee.local_decls[a].ty)).is_none())
-                {
+                if callee.arg_count != args.len() {
                     return None;
                 }
                 // A real call handles recursion and keeps the code size bounded.
                 let target = tcx.symbol_name(inst).name.to_string();
                 if let Ok(index) = targets.binary_search(&target) {
                     if args.len() <= 4
-                        && matches!(
+                        && (callee.return_ty().is_unit() || matches!(
                             flags(word_base(tcx, callee.return_ty())),
                             Some(0 | 256 | 512 | 768)
-                        )
+                        ))
                         && callee.args_iter().all(|a| {
-                            matches!(
-                                flags(word_base(tcx, callee.local_decls[a].ty)),
-                                Some(0 | 256 | 512 | 768)
-                            )
+                            let t=callee.local_decls[a].ty;
+                            matches!(flags(word_base(tcx,t)),Some(0|256|512|768))
+                            || matches!(t.kind(),ty::Ref(_,v,_) if matches!(flags(v),Some(0|256|512|768)) && !v.is_bool())
                         })
                     {
                         for (i, arg) in args.iter().enumerate() {
@@ -1500,6 +1484,13 @@ fn translate<'tcx>(
                         emit(20, to.index() as u32, zero, zero);
                         continue;
                     }
+                }
+                if dropping
+                    || callee
+                        .args_iter()
+                        .any(|a| flags(word_base(tcx, callee.local_decls[a].ty)).is_none())
+                {
+                    return None;
                 }
                 let sub = translate(tcx, &callee, depth + 1, targets, false, &[None; 5])?;
                 let base = locals;

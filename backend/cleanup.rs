@@ -49,6 +49,67 @@ pub fn element<'tcx>(tcx: TyCtxt<'tcx>, t: ty::Ty<'tcx>) -> Option<ty::Instance<
     ty::Instance::try_resolve(tcx, env, did, args).ok()?
 }
 
+// A call from a termination handler must not unwind. Check the complete
+// monomorphised call graph, including helpers shared by multiple paths.
+pub fn non_unwinding<'t>(tcx: TyCtxt<'t>, root: &Body<'t>, targets: &[String]) -> Option<()> {
+    let env = ty::TypingEnv::fully_monomorphized();
+    let mut seen = std::collections::HashSet::new();
+    let mut pending = Vec::new();
+    let mut check = |body: &Body<'t>, pending: &mut Vec<ty::Instance<'t>>| -> Option<()> {
+        let mut returns = false;
+        for bb in body.basic_blocks.iter() {
+            if bb.is_cleanup {
+                return None;
+            }
+            match &bb.terminator.kind {
+                TerminatorKind::Return => returns = true,
+                TerminatorKind::Goto { .. } | TerminatorKind::SwitchInt { .. } => (),
+                TerminatorKind::Call {
+                    func: Operand::Constant(f),
+                    target: Some(_),
+                    unwind: UnwindAction::Continue | UnwindAction::Unreachable,
+                    ..
+                } => {
+                    let ty::FnDef(did, args) = f.const_.ty().kind() else {
+                        return None;
+                    };
+                    let instance =
+                        ty::Instance::try_resolve(tcx, env, did, args.skip_binder()).ok()??;
+                    if !instance.def_id().is_local()
+                        || !matches!(instance.def, ty::InstanceKind::Item(_))
+                    {
+                        return None;
+                    }
+                    if seen.insert(instance) {
+                        let name = tcx.symbol_name(instance).name;
+                        targets.binary_search_by(|s| s.as_str().cmp(name)).ok()?;
+                        pending.push(instance);
+                    }
+                }
+                _ => return None,
+            }
+        }
+        returns.then_some(())
+    };
+    check(root, &mut pending)?;
+    while let Some(inst) = pending.pop() {
+        let body = tcx.instance_mir(inst.def);
+        if inst.args.is_empty() {
+            check(body, &mut pending)?;
+        } else {
+            let specialized = inst
+                .try_instantiate_mir_and_normalize_erasing_regions(
+                    tcx,
+                    env,
+                    ty::EarlyBinder::bind(tcx, body.clone()),
+                )
+                .ok()?;
+            check(&specialized, &mut pending)?;
+        }
+    }
+    Some(())
+}
+
 // Follow rustc's order, rejecting any cleanup whose effects we cannot reproduce.
 pub fn edge(body: &Body<'_>, mut bb: BasicBlock, guards: &[(Local, u64)]) -> Option<Vec<usize>> {
     let mut order = Vec::new();

@@ -45,6 +45,7 @@ fn check(dir: &Path, uuid: &str, name: &str, arch: &str) -> Result<()> {
         ("drop_items", "drop_items", 10),
         ("drop_flow", "drop_flow", 7),
         ("drop_refs", "drop_refs", 7),
+        ("drop_calls", "drop_calls", 9),
         ("unsupported_owned", "", 0),
         ("unsupported_push", "", 0),
         ("unsupported_push_flags", "", 0),
@@ -61,6 +62,7 @@ fn check(dir: &Path, uuid: &str, name: &str, arch: &str) -> Result<()> {
         ("unsupported_future", "", 0),
         ("unsupported_drop", "", 0),
         ("unsupported_item_drop", "", 0),
+        ("unsupported_drop_call", "", 0),
         ("unsupported", "", 0),
     ] {
         let (source, panic) = if let Some(base) = case.strip_suffix("_abort") {
@@ -127,7 +129,10 @@ fn check(dir: &Path, uuid: &str, name: &str, arch: &str) -> Result<()> {
                         "unsupported aggregate ABI or MIR"
                     } else if case == "unsupported_future" {
                         "unsupported poll layout"
-                    } else if matches!(case, "unsupported_drop" | "unsupported_item_drop") {
+                    } else if matches!(
+                        case,
+                        "unsupported_drop" | "unsupported_item_drop" | "unsupported_drop_call"
+                    ) {
                         "unsupported destructor body"
                     } else {
                         "unsupported type u128"
@@ -154,6 +159,7 @@ fn check(dir: &Path, uuid: &str, name: &str, arch: &str) -> Result<()> {
             "drop_items" => 8,
             "drop_flow" => 5,
             "drop_refs" => 5,
+            "drop_calls" => 8,
             "callbacks" => count,
             "futures" => 5,
             "features" | "features_abort" => 3,
@@ -185,7 +191,7 @@ fn check(dir: &Path, uuid: &str, name: &str, arch: &str) -> Result<()> {
                     && (case != "push_many" || s.split_whitespace().any(|v| v == "scopes=4"))
                     && (case != "push_chain" || s.split_whitespace().any(|v| v == "scopes=8"))
                     && (case != "push_branch" || s.split_whitespace().any(|v| v == "scopes=8"))
-                    && (!matches!(case, "drop_items" | "drop_flow")
+                    && (!matches!(case, "drop_items" | "drop_flow" | "drop_calls")
                         || s.split_whitespace().any(|v| v == "scopes=2"))
                     && (case != "drop_refs" || s.split_whitespace().any(|v| v == "scopes=1"))
             })
@@ -208,17 +214,23 @@ fn check(dir: &Path, uuid: &str, name: &str, arch: &str) -> Result<()> {
             return Err(format!("unexpected code generation: {log}").into());
         }
         let exe = dir.join(format!("{case}.exe"));
-        if !compiler()?
+        let caller = compiler()?
             .arg(panic)
             .arg(format!("tests/native/{test}.rs"))
             .arg("--extern")
             .arg(format!("{source}={}", lib.display()))
             .arg("-o")
             .arg(&exe)
-            .status()?
-            .success()
-        {
-            return Err("test build failed".into());
+            .output()?;
+        if !caller.status.success() {
+            let diagnostics = format!(
+                "{case} caller build failed ({:?})\n{}{}",
+                caller.status,
+                String::from_utf8_lossy(&caller.stdout),
+                String::from_utf8_lossy(&caller.stderr)
+            );
+            fs::write(dir.join(format!("{case}.build.log")), &diagnostics)?;
+            return Err(diagnostics.into());
         }
         let run = Command::new(&exe).output()?;
         if !run.status.success() {
@@ -257,6 +269,7 @@ fn check(dir: &Path, uuid: &str, name: &str, arch: &str) -> Result<()> {
             "drop_items"=>"65536 counter drops, 65536 nested drops and three guarded paths passed",
             "drop_flow"=>"65536 looping drops, two vector paths and eight guard paths passed",
             "drop_refs"=>"65536 two-reference drops, 65536 mixed-width drops and two cleanup paths passed",
+            "drop_calls"=>"65536 nested destructor calls, two vector paths and eight stack paths passed",
             "wide_flow"=>"65536 wide switch and loop cases passed",
             "spills"=>"65536 spill cases and four unwinds passed",
             "arms"=>"65536 enum moves and 41-way matches passed",

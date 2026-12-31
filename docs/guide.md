@@ -45,7 +45,9 @@ The supported element is an unpacked local struct with one or more `&mut u32` or
 
 The [multiple-reference examples](../examples/drop_refs.rs) update two counters and combine three mutable references of different widths in a loop. The CUDA register allocator keeps each pointer live through its last load or store. The [caller](../tests/native/drop_refs.rs) checks the resulting values on normal return and during unwinding. Rebuild the native generator and the Rust back end together for this operand format.
 
-The [control-flow examples](../examples/drop_flow.rs) use a loop, a conditional update and a multiway match inside `Drop`. The method must be available in the same compilation unit. Supported MIR terminators are jumps, integer switches and returns. Calls, assertions and cleanup blocks within the destructor are rejected. The [tests](../tests/native/drop_flow.rs) also exercise a Rust `fn()` callback that returns normally or unwinds through a guard. [Panicking element destructors](../tests/native/unsupported_item_drop.rs) and [reference-counted elements](../tests/native/unsupported_owned.rs) remain unsupported.
+The [control-flow examples](../examples/drop_flow.rs) use a loop, a conditional update and a multiway match inside `Drop`. The [tests](../tests/native/drop_flow.rs) also exercise a Rust `fn()` callback that returns normally or unwinds through a guard.
+
+The [destructor call examples](../examples/drop_calls.rs) pass mutable references and integers to local Rust functions. The compiler checks the specialised MIR of each reachable helper before generating a direct call. Each function must be available in the compilation unit and use supported operations, jumps, switches, direct calls and returns. An assertion, indirect call or cleanup block anywhere along this chain disqualifies the destructor. The [negative test](../tests/native/unsupported_drop_call.rs) places a division by a variable two calls below `Drop`. [Panicking element destructors](../tests/native/unsupported_item_drop.rs) and [reference-counted elements](../tests/native/unsupported_owned.rs) remain unsupported.
 
 The [growth examples](../examples/growth.rs) append integers, floating-point values, arrays, tuples and records to borrowed vectors. For an aggregate, the generated stores follow rustc’s field offsets and leave padding untouched. The back end lowers each supported `push_mut` call in the MIR control flow. A function can append twice, choose between two vectors or append in a loop and return the final length. Each call reads the current pointer and capacity, so the next iteration sees any reallocation. CUDA emits Win64 code for the write, the growth path and any exported `RawVec::grow_one` helper. The host Rust allocator runs only when the vector is full.
 
@@ -151,6 +153,7 @@ Export requires a single concrete coroutine with one to three owned `u32` inputs
 | [Destructors](../tests/native/guards.rs) | Up to three live guards, normal return and six unwind paths |
 | [Destructor control flow](../tests/native/drop_flow.rs) | Mixed-width fields, loops, branching and unit-returning callbacks |
 | [Multiple references](../tests/native/drop_refs.rs) | Separate mutable fields, nested vectors and capacity panic cleanup |
+| [Destructor calls](../tests/native/drop_calls.rs) | Nested local calls, mutable arguments and normal and exceptional exits |
 | [Futures](../tests/native/futures.rs) | 65,536 inputs, two suspension points, wake counts, cancellation and cleanup after a panic |
 | [Object layout](../bench/layout.rs) | Code alignment and symbol names for 8,193 functions, checked against a serial implementation |
 
