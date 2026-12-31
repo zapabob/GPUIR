@@ -1,11 +1,13 @@
 #![no_std]
 extern crate alloc;
-use alloc::{string::String, vec::Vec};
+use alloc::{string::String, sync::Arc, vec::Vec};
 
-// The second call has two possible sets of live owners at run time.
+// One branch retains a reference-counted owner across both pushes.
+// Dynamic flags must not bypass recursive destructor checks.
 #[inline(never)]
-pub fn push_twice(dst: &mut Vec<String>, first: String, second: String) {
+pub fn push_twice(dst: &mut Vec<String>, first: String, second: String, shared: Vec<Arc<u64>>) {
     if dst.len() > 1 {
+        drop(shared);
         dst.push(first);
     }
     dst.push(second);

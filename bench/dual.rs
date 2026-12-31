@@ -39,6 +39,7 @@ fn check(dir: &Path, uuid: &str, name: &str, arch: &str) -> Result<()> {
         ("push_owned", "push_owned", 11),
         ("push_many", "push_many", 8),
         ("push_chain", "push_chain", 9),
+        ("push_branch", "push_branch", 10),
         ("zero_size", "zero_size", 7),
         ("release_buffers", "release_buffers", 10),
         ("unsupported_owned", "", 0),
@@ -143,6 +144,7 @@ fn check(dir: &Path, uuid: &str, name: &str, arch: &str) -> Result<()> {
             "push_owned" => 11,
             "push_many" => 8,
             "push_chain" => 9,
+            "push_branch" => 10,
             "zero_size" => 5,
             "release_buffers" => 9,
             "callbacks" => count,
@@ -175,6 +177,7 @@ fn check(dir: &Path, uuid: &str, name: &str, arch: &str) -> Result<()> {
                     && (case != "push_owned" || s.split_whitespace().any(|v| v == "scopes=4"))
                     && (case != "push_many" || s.split_whitespace().any(|v| v == "scopes=4"))
                     && (case != "push_chain" || s.split_whitespace().any(|v| v == "scopes=8"))
+                    && (case != "push_branch" || s.split_whitespace().any(|v| v == "scopes=8"))
             })
             || (case == "wide_flow"
                 && !log.lines().any(|s| {
@@ -236,6 +239,7 @@ fn check(dir: &Path, uuid: &str, name: &str, arch: &str) -> Result<()> {
             "push_owned"=>"65536 owned pairs and normal and unwind drops passed",
             "push_many"=>"65536 mixed transfers and five ordered deallocations on return and unwind passed",
             "push_chain"=>"65536 double and triple moves and three distinct unwind sites passed",
+            "push_branch"=>"65536 conditional transfers and 12 joined cleanup paths passed",
             "capacity"=>"65536 capacity cases, global allocator and four overflow panics passed",
             "growth"=>"65536 integer pushes, 65536 flow cases, 65536 aggregate pushes, aligned blocks, float bits and failed reallocation passed",
             "zero_size"=>"65536 zero-sized cases, no allocations and three overflow panics passed",
