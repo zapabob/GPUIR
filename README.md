@@ -2,27 +2,52 @@
 
 # GPUIR
 
-**GPUIR is an experimental Rust compiler back end for Windows x64.** It batches functions on an NVIDIA GPU and produces a Rust library that runs on the CPU. You can also run a restricted set of Rust futures directly on CUDA.
+**GPUIR is an experimental Rust compiler back end for Windows x64.** It compiles batches of Rust functions on an NVIDIA GPU and emits Windows x64 COFF objects with relocations and unwind metadata that link directly into standard Rust binaries. A restricted subset of Rust futures can also run directly on CUDA.
 
-[Download v0.9.0](https://github.com/zapabob/GPUIR/releases/tag/v0.9.0) · [Build a library](#build-a-library) · [Try Strata](#try-strata) · [Technical guide](docs/guide.md)
+[Download v0.10.0](https://github.com/zapabob/GPUIR/releases/tag/v0.10.0) · [New in 0.10.0](#new-in-0100) · [Build a library](#build-a-library) · [Try Strata](#try-strata) · [Technical guide](docs/guide.md)
 
-## What the GPU compiles
+## What runs on the GPU
 
-Rustc checks types and borrows, specialises generic functions and produces optimised MIR on the CPU. GPUIR reads the layouts and control flow. CUDA then selects x86-64 instructions, allocates temporary storage and builds COFF objects with relocations and Windows unwind records.
+| Stage | Where it runs |
+| --- | --- |
+| Parsing, type & borrow checking, monomorphisation, MIR generation | `rustc` on the CPU |
+| Layout inspection and batching | GPUIR on the CPU |
+| Wide-stream validation & MIR block-target resolution (`prepare_wide`) | CUDA on the GPU |
+| x86-64 instruction selection & register / spill allocation | CUDA on the GPU |
+| Function sizing, symbol packing & Win64 unwind offset scans | CUDA on the GPU |
+| COFF header, relocation & unwind table generation | CUDA on the GPU |
+| Panic symbol / source-location lookup & archive writing | `rustc` / host |
 
-**Rust support is partial.** In strict mode an unsupported function stops the build. In split mode you choose which functions CUDA must compile, and LLVM handles the rest. The [technical guide](docs/guide.md#limits-of-direct-generation) lists the limits of each path.
+**Rust support is partial and full GPU compilation remains in progress.** In strict mode (`GPUIR_GPU_ONLY=1`), any unsupported function stops the build without silently falling back. In split mode (`GPUIR_SPLIT=native`), CUDA compiles the functions you select and LLVM compiles the rest. See the [technical guide](docs/guide.md#limits-of-direct-generation) for exact boundaries.
 
-## New in 0.9.0
+## New in 0.10.0
 
-- **Error handling.** Follow a multi-field error through two uses of `?` in [faults.rs](examples/faults.rs). The generated code copies only the active variant, including nested values such as `Result<Option<Flagged>, Fault>`.
-- **Trait calls.** [conversions.rs](examples/conversions.rs) shows a user-defined `From` conversion, an overloaded `+` operator and two implementations of a generic trait bound.
-- **Selective compilation.** Build a function inside an existing Rust crate without extracting it into a separate library. The [Strata example](#try-strata) uses the original source files.
+- **Owned vectors, strings and growth.** Move, construct and drop `Vec<T>` and `String` buffers using Rust's `Global` allocator, including `Vec::with_capacity`, `push_mut`, loops, branches, aggregates, floating-point values, zero-sized types and Win64 unwind cleanup across multiple owned pushes and control-flow joins.
+- **Custom destructors.** Lower `Drop` implementations with looping/branching control flow, scalar fields, multiple mutable references, validated local element destructors and transitive local function calls. Destructors that can panic or make indirect calls along their call graph are rejected.
+- **128-bit and narrow integer codegen.** Support `u8`/`i8`/`u16`/`i16` casts, bit operations, arithmetic and overflow checks; saturating `add`/`sub`/`mul` across ten integer types; and checked/saturating arithmetic, rotations, byte swaps, bit reversals, zero counts and population counts on `u128` and `i128` (baseline x86-64 instructions only, no optional POPCNT/LZCNT/TZCNT required).
+- **Larger functions and GPU-side pipeline passes.** Expand limits to **128 blocks, 512 instructions, 64 locals, 48 panic sites and 32 KiB per function** with register spilling and Win64 large-frame unwind records. Move function sizing/relocation packing, Win64 unwind offset scans and COFF request validation, and wide MIR block-target resolution (`prepare_wide`) onto CUDA.
+- **Strata two-function path.** Emit static string literals (up to 512 bytes) behind RIP-relative addresses so `bench/strata_geometry.rs` compiles both `scalar_bytes` and `ggml_type_geometry` on CUDA.
+
+## Verified on both GPUs (v0.10.0)
+
+Tested on **RTX 3080 (`sm_86`)** and **RTX 5060 Ti (`sm_120`)** with pinned `nightly-2026-12-30` and CUDA Toolkit 13.5:
+
+| Check | Result per GPU |
+| --- | --- |
+| Dual-device regression suite (`bench/dual.rs`) | **558 distinct functions** across 37 crates (39 groups including `-Cpanic=abort` variants), **10 unsupported crates rejected** |
+| Object parity | **39 / 39 COFF objects** byte-identical across `sm_86` and `sm_120` |
+| Object layout (`bench/layout.rs`) | **8,193 functions and symbols** matched serial reference |
+| Wide-stream & MIR-block boundary suite (`tests/native/wide_slots.rs`) | Passed (512-block `BlockScan`, 48/49 panic sites, 63-arg type table, 4 KiB / 32 KiB limits, legacy parity and negative tests) |
+| Strata isolated two-function runner (`bench/strata_geometry.rs`) | 2 GPU-generated functions, 13 tests and protocol 1 passed |
+| Standalone Cargo crate (`cargo test --locked --offline`) | 9 / 9 passed in debug and release |
+
+The function count counts each function once even when tested under both unwind and abort panic strategies.
 
 ## Build a library
 
-You need Windows x64, Rustup, Visual Studio 2022 Build Tools with the C++ x64 tools and Windows SDK, and an NVIDIA GPU. The supplied scripts target the RTX 3080 (`sm_86`) and RTX 5060 Ti (`sm_120`). We tested CUDA Toolkit 13.5.
+Requirements: Windows x64, Rustup, Visual Studio 2022 Build Tools (C++ x64 tools and Windows SDK), CUDA Toolkit 13.5 and an NVIDIA GPU (`sm_86` or `sm_120` in the supplied scripts).
 
-Open **Command Prompt** at the repository root. If Visual Studio is in a custom location, use its x64 Native Tools prompt. The source archive includes neither the compiler toolchain nor prebuilt binaries.
+Open **Command Prompt** at the repository root (or an x64 Native Tools prompt if Visual Studio is installed in a custom location). The source archive contains neither the toolchain nor prebuilt binaries.
 
 ```bat
 set "RUSTUP_HOME=%CD%\target\rustup"
@@ -37,13 +62,13 @@ rustc --edition=2021 tests\native\backend.rs --extern kernels=target\libkernels.
 target\check-kernels.exe
 ```
 
-Look for `GPUIR CUDA leaves=5` in the compiler output and `65536 inputs passed` from the test. The [five functions](examples/kernels.rs) use wrapping arithmetic. Keep overflow checks enabled in code that relies on them.
+Look for `GPUIR CUDA leaves=5` from the compiler and `65536 inputs passed` from the test. Rebuild `rustc_codegen_gpuir.dll` and `gpuir-native.exe` together whenever updating revisions or the pinned nightly toolchain, because GPUIR uses private `rustc` interfaces and versioned wire formats.
 
-GPUIR uses private rustc interfaces. Rebuild the DLL and CUDA generator together when changing versions. The local Rustup installation lives under `target`, so `cargo clean` removes it. Open a fresh prompt for the following tests to clear the strict-mode settings.
+The local Rustup installation lives under `target`, so `cargo clean` removes it. Open a fresh prompt before running the tests below to clear strict-mode variables.
 
 ## Try Strata
 
-The [Strata runner](bench/strata.rs) builds the GGUF preflight tool from a [pinned Strata revision](https://github.com/zapabob/Strata/tree/4b6a340d757d344969846df129b417b51636f44d/terminal/crates/strata-gguf-preflight). It reads the files from Git and leaves your checkout untouched. You need both test cards, Git, a local clone containing that revision and an existing NVMe directory without spaces. Adjust these paths to suit your machine.
+The [Strata runner](bench/strata.rs) builds the GGUF preflight helper from a [pinned Strata revision](https://github.com/zapabob/Strata/tree/4b6a340d757d344969846df129b417b51636f44d/terminal/crates/strata-gguf-preflight) without modifying your checkout. You need both test cards, Git, a local clone containing that revision and an existing NVMe directory without spaces.
 
 ```bat
 set STRATA_REPO=C:\src\Strata
@@ -51,23 +76,28 @@ set GPUIR_NVME_DIR=D:\GPUIR-temp
 strata-test.cmd
 ```
 
-CUDA generates the x86-64 code for `scalar_bytes`. LLVM compiles the remaining functions. The runner compares 65,537 inputs with an LLVM reference, runs the helper’s eleven tests and checks the protocol 1 response. This covers the GGUF helper only. See [build details and output paths](docs/guide.md#strata-build-details).
+CUDA compiles `scalar_bytes` and LLVM compiles the rest; the runner checks 65,537 inputs against an LLVM reference, runs the helper's tests and compares protocol 1 output. To test the two-function development build (`scalar_bytes` and `ggml_type_geometry`), run `bench/strata_geometry.rs` as documented in the [technical guide](docs/guide.md#test-the-two-function-development-build). Both cover the GGUF helper only — the desktop app and inference engine have separate builds.
 
 ## Check both GPUs
 
-The [dual-device suite](bench/dual.rs) selects each GPU by UUID and checks the device reported by CUDA. In v0.9.0, each card passed **197 distinct functions** and rejected six unsupported crates. All **17 COFF objects** matched byte for byte across the two cards. The function count includes each function once even when tested under both panic strategies.
-
 | Command | What it checks |
 | --- | --- |
-| `dual-test.cmd` | Direct code generation, cross-crate execution, object comparison and rejection tests |
+| `dual-test.cmd` | Full dual-GPU codegen, execution, COFF parity, rejection tests and `wide_slots` boundary checks |
 | `device-test.cmd` | [CUDA polling and scheduling](docs/guide.md#run-a-batch-of-futures-on-cuda) against a Rust reference |
-| `peer-test.cmd nvme` | [Two-way transfer](docs/guide.md#share-work-between-two-different-gpus) of suspended tasks between different GPUs |
-| `strata-test.cmd` | A mixed CUDA and LLVM build of the Strata GGUF helper |
+| `peer-test.cmd nvme` | [Two-way NVMe transfer](docs/guide.md#share-work-between-two-different-gpus) of suspended tasks between two different GPUs |
+| `strata-test.cmd` | Mixed CUDA and LLVM build of the Strata GGUF preflight helper |
 
-Set `GPUIR_NVME_DIR` to an existing local NVMe directory for the transfer test. The two cards tested here reported no direct CUDA peer access. The NVMe path uses a 64 KiB host buffer and requires no graphics SLI.
+Set `GPUIR_NVME_DIR` to an existing local NVMe directory for the transfer and Strata tests. The two cards tested here report no direct CUDA peer access; the NVMe path uses a 64 KiB host buffer and requires no graphics SLI.
+
+## Known limitations
+
+- No full GPU front end yet (`rustc` remains on the CPU for parsing, type/borrow checking, traits, monomorphisation and MIR).
+- Direct generation enforces hard per-function bounds (128 scalar blocks, 512 instructions, 64 locals, 48 panic sites, 32 KiB machine code, 512-byte embedded literals).
+- Arbitrary user assertions, panicking or indirect-calling element destructors, reference-counted element drops and general ABI/MIR patterns outside the documented subsets are rejected in strict mode.
+- No general v0.10.0 runtime speed benchmark against LLVM is published here. The [v0.6.0 CSV](bench/results/v0.6.0.csv) covers a specific combined-update workload only.
 
 ## Explore further
 
-- [Inspect the shared C and Rust IR](docs/guide.md#explore-the-ir) with Rust and Cargo alone.
-- [Choose a compilation mode](docs/guide.md#other-compilation-modes) for existing projects.
-- [Read the benchmark methodology](docs/guide.md#performance-measurements). The published timings cover a particular v0.6.0 workload. We have no general speed comparison with LLVM for v0.9.0.
+- [Technical guide](docs/guide.md) — wire protocol details, wide/narrow arithmetic, ownership/unwind rules, CUDA futures and Strata export instructions.
+- [Inspect the shared C and Rust IR](docs/guide.md#explore-the-ir) with `cargo test --offline --locked`.
+- [Other compilation modes](docs/guide.md#other-compilation-modes) — hybrid `gpucc` and Cargo fallback workflows.
