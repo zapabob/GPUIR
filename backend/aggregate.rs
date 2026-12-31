@@ -1253,6 +1253,147 @@ pub fn lower<'t>(tcx: TyCtxt<'t>, b: &Body<'t>, modes: &[&PassMode]) -> Option<V
     lower_inner(tcx, b, modes, None)
 }
 
+// Track the original Win64 argument behind each move. The descriptors are
+// immutable on this straight-line path, so the handler can use their homes.
+struct PushGuards {
+    handler: u32,
+    sites: Vec<Option<Vec<Value>>>,
+}
+fn push_sites<'t>(tcx: TyCtxt<'t>, b: &Body<'t>, handler: u32) -> Option<(PushGuards, Vec<Local>)> {
+    if b.basic_blocks.len() > MAX_LABELS || b.local_decls.len() > 64 {
+        return None;
+    }
+    let mut origins = vec![None; b.local_decls.len()];
+    for (i, slot) in origins.iter_mut().enumerate().take(b.arg_count + 1).skip(2) {
+        *slot = Some(Local::from_usize(i));
+    }
+    let mut flags = vec![None; b.local_decls.len()];
+    let mut sites = vec![None; b.basic_blocks.len()];
+    let mut layout: Vec<Local> = Vec::new();
+    let mut current = START_BLOCK;
+    let mut seen = vec![false; b.basic_blocks.len()];
+    loop {
+        if std::mem::replace(&mut seen[current.index()], true) {
+            return None;
+        }
+        let block = &b.basic_blocks[current];
+        for stmt in &block.statements {
+            let a = match &stmt.kind {
+                StatementKind::StorageLive(l) | StatementKind::StorageDead(l) => {
+                    flags[l.index()] = None;
+                    if origins[l.index()].is_some() {
+                        return None;
+                    }
+                    continue;
+                }
+                StatementKind::Assign(a) => a,
+                _ => return None,
+            };
+            let dst = a.0.as_local()?;
+            if dst == RETURN_PLACE {
+                continue;
+            }
+            if dst.index() <= b.arg_count {
+                return None;
+            }
+            match &a.1 {
+                Rvalue::Use(Operand::Constant(c), _) if b.local_decls[dst].ty.is_bool() => {
+                    flags[dst.index()] = Some(c.const_.try_to_scalar_int()?.to_bits_unchecked());
+                }
+                Rvalue::Use(Operand::Move(src), _) => {
+                    let owner = origins[src.as_local()?.index()].take()?;
+                    if origins[dst.index()].replace(owner).is_some() {
+                        return None;
+                    }
+                }
+                _ => return None,
+            }
+        }
+        match &block.terminator.kind {
+            TerminatorKind::Call {
+                args,
+                unwind,
+                target: Some(target),
+                ..
+            } if args.len() == 2 => {
+                if args[0].node.place()?.as_local()?.index() != 1 {
+                    return None;
+                }
+                let mut pending = origins.clone();
+                let mut order = Vec::new();
+                if args[1]
+                    .node
+                    .ty(&b.local_decls, tcx)
+                    .needs_drop(tcx, ty::TypingEnv::fully_monomorphized())
+                {
+                    let Operand::Move(p) = &args[1].node else {
+                        return None;
+                    };
+                    let i = p.as_local()?.index();
+                    order.push(pending[i].take()?);
+                    origins[i] = None;
+                }
+                match unwind {
+                    UnwindAction::Continue => {}
+                    UnwindAction::Cleanup(edge) => {
+                        let mut next = *edge;
+                        let mut budget = b.basic_blocks.len();
+                        loop {
+                            budget = budget.checked_sub(1)?;
+                            let cleanup = &b.basic_blocks[next];
+                            if !cleanup.is_cleanup || !cleanup.statements.is_empty() {
+                                return None;
+                            }
+                            match &cleanup.terminator.kind {
+                                TerminatorKind::UnwindResume => break,
+                                TerminatorKind::Drop { place, target, .. } => {
+                                    order.push(pending[place.as_local()?.index()].take()?);
+                                    next = *target;
+                                }
+                                TerminatorKind::SwitchInt { discr, targets } => {
+                                    next = targets.target_for_value(
+                                        flags[discr.place()?.as_local()?.index()]?,
+                                    );
+                                }
+                                _ => return None,
+                            }
+                        }
+                    }
+                    _ => return None,
+                }
+                if pending.iter().any(Option::is_some) {
+                    return None;
+                }
+                if current == START_BLOCK {
+                    layout = order.clone();
+                }
+                // Match the current drop order to the handler's typed slots.
+                // A null slot skips a value transferred by an earlier push.
+                let mut saved = vec![ZERO; layout.len()];
+                let mut positions = layout.iter().enumerate();
+                for owner in order {
+                    let (slot, _) = positions
+                        .find(|(_, arg)| b.local_decls[**arg].ty == b.local_decls[owner].ty)?;
+                    saved[slot] = (owner.index() as u32, 0);
+                }
+                sites[current.index()] = Some(saved);
+                current = *target;
+            }
+            TerminatorKind::Drop { place, target, .. } => {
+                origins[place.as_local()?.index()].take()?;
+                current = *target;
+            }
+            TerminatorKind::Goto { target, .. } => current = *target,
+            TerminatorKind::Return if !origins.iter().any(Option::is_some) => break,
+            _ => return None,
+        }
+    }
+    if layout.len() != b.arg_count - 1 {
+        return None;
+    }
+    Some((PushGuards { handler, sites }, layout))
+}
+
 // The Win64 termination handler receives the address of a saved argument
 // pointer. Only protect the growth call, before the vector owns the value.
 pub fn guarded_push<'t>(
@@ -1271,69 +1412,11 @@ pub fn guarded_push<'t>(
     {
         return None;
     }
-    let first = &b.basic_blocks[START_BLOCK];
-    let TerminatorKind::Call { args, unwind, .. } = &first.terminator.kind else {
-        return None;
-    };
-    if args.len() != 2
-        || args[0].node.place()?.as_local()?.index() != 1
-        || first.statements.iter().any(|s| {
-            !matches!(
-                s.kind,
-                StatementKind::StorageLive(_) | StatementKind::StorageDead(_)
-            )
-        })
-        || b.basic_blocks
-            .iter()
-            .any(|bb| bb.terminator.successors().any(|t| t == START_BLOCK))
-    {
-        return None;
-    }
+    let (guards, order) = push_sites(tcx, b, handler)?;
     let env = ty::TypingEnv::fully_monomorphized();
-    // push_mut owns its input before the caller's cleanup edge runs.
-    // Follow the actual MIR order, rejecting duplicate or conditional drops.
-    let mut order = Vec::new();
-    if args[1].node.ty(&b.local_decls, tcx).needs_drop(tcx, env) {
-        let Operand::Move(p) = &args[1].node else {
-            return None;
-        };
-        order.push(p.as_local()?);
-    }
-    let shared_edge = match unwind {
-        UnwindAction::Cleanup(edge) if order.is_empty() => Some(*edge),
-        _ => None,
-    };
-    match unwind {
-        UnwindAction::Continue => {}
-        UnwindAction::Cleanup(edge) => {
-            let mut next = *edge;
-            loop {
-                let block = &b.basic_blocks[next];
-                if !block.is_cleanup || !block.statements.is_empty() {
-                    return None;
-                }
-                match &block.terminator.kind {
-                    TerminatorKind::UnwindResume => break,
-                    TerminatorKind::Drop { place, target, .. } if order.len() < b.arg_count - 1 => {
-                        let arg = place.as_local()?;
-                        if order.contains(&arg) {
-                            return None;
-                        }
-                        order.push(arg);
-                        next = *target;
-                    }
-                    _ => return None,
-                }
-            }
-        }
-        _ => return None,
-    }
-    if order.len() != b.arg_count - 1 {
-        return None;
-    }
     let mut cleanup = Stream(vec![6, 0, 1, 1, 0]);
     cleanup.emit(0, 0, ZERO, ZERO);
-    for arg in order {
+    for (slot, arg) in order.into_iter().enumerate() {
         if !(2..=b.arg_count).contains(&arg.index()) {
             return None;
         }
@@ -1344,7 +1427,11 @@ pub fn guarded_push<'t>(
         }
         let mut node = Node::layout(&LayoutCx::new(tcx, env), layout, 0, &mut 256)?;
         // Each complete drop ends its temporaries' lifetimes.
-        cleanup.emit(47, 5, (1, 0), (255, 8 * (arg.index() - 2) as u64));
+        cleanup.emit(47, 5, (1, 0), (255, 8 * slot as u64));
+        let next = cleanup.label()?;
+        if guards.sites.iter().flatten().any(|site| site[slot] == ZERO) {
+            cleanup.emit(277, next, (5, 0), ZERO);
+        }
         let mut slots = 6..64;
         let mut fresh = || slots.next();
         node.leaves(&mut |w| {
@@ -1356,7 +1443,6 @@ pub fn guarded_push<'t>(
             Some(())
         })?;
         // Prove the entire drop tree is supported before permitting an opaque move.
-        let next = cleanup.label()?;
         release(tcx, owner, &node, &mut cleanup, &mut fresh, next)?;
         cleanup.emit(0, next, ZERO, ZERO);
     }
@@ -1365,17 +1451,14 @@ pub fn guarded_push<'t>(
         return None;
     }
     cleanup.0[1] = ((cleanup.0.len() - 5) / 8) as u32;
-    Some((
-        lower_inner(tcx, b, modes, Some((handler, shared_edge)))?,
-        cleanup.0,
-    ))
+    Some((lower_inner(tcx, b, modes, Some(guards))?, cleanup.0))
 }
 
 fn lower_inner<'t>(
     tcx: TyCtxt<'t>,
     b: &Body<'t>,
     modes: &[&PassMode],
-    guard: Option<(u32, Option<BasicBlock>)>,
+    guard: Option<PushGuards>,
 ) -> Option<Vec<u32>> {
     if modes.len() != b.arg_count + 1
         || b.basic_blocks.len() > MAX_LABELS
@@ -1709,19 +1792,10 @@ fn lower_inner<'t>(
                 unwind,
                 ..
             } if args.len() == 2 => {
-                // Reuse a handler only when the same owners are still live.
-                let protected = match (id, guard, unwind) {
-                    (0, Some(_), _) => true,
-                    (_, _, UnwindAction::Continue) => false,
-                    (_, Some((_, Some(edge))), UnwindAction::Cleanup(other)) if edge == *other => {
-                        if b.basic_blocks.iter().any(|block|block.statements.iter().any(|s|
-                            !matches!(s.kind,StatementKind::StorageLive(_)|StatementKind::StorageDead(_))
-                            && !matches!(&s.kind,StatementKind::Assign(a) if a.0.as_local()==Some(RETURN_PLACE))
-                        )){return None;}
-                        true
-                    }
-                    _ => return None,
-                };
+                let saved = guard.as_ref().and_then(|g| g.sites[id].as_ref());
+                if saved.is_none() && !matches!(unwind, UnwindAction::Continue) {
+                    return None;
+                }
                 let receiver = args[0].node.place()?.as_local()?;
                 let owner = vars.get(receiver.index())?;
                 if !owner.borrowed {
@@ -1736,7 +1810,7 @@ fn lower_inner<'t>(
                 )?;
                 let dst = place(&vars, *destination)?.scalar()?;
                 let append = if args[1].node.ty(&b.local_decls, tcx).needs_drop(tcx, env) {
-                    if !protected || id != 0 || size != 24 {
+                    if saved.is_none() || size != 24 {
                         return None;
                     }
                     let mut fields = Vec::new();
@@ -1756,14 +1830,14 @@ fn lower_inner<'t>(
                 if scratch.is_none() {
                     scratch = Some([fresh()?, fresh()?, fresh()?, fresh()?, fresh()?, fresh()?]);
                 }
-                if protected {
-                    for arg in 2..=b.arg_count {
-                        out.emit(41, 0, (arg as u32, 0), (255, (arg - 2) as u64));
+                if let Some(saved) = saved {
+                    for (slot, &input) in saved.iter().enumerate() {
+                        out.emit(41, 0, input, (255, slot as u64));
                     }
                     out.emit(44, 0, ZERO, ZERO);
                 }
                 out.grow(size, align, home, Some(append), scratch?)?;
-                if protected {
+                if saved.is_some() {
                     out.emit(45, 0, ZERO, ZERO);
                 }
                 out.emit(20, target.index() as u32, ZERO, ZERO);
@@ -1814,7 +1888,10 @@ fn lower_inner<'t>(
             return None;
         }
     }
-    if let Some((target, _)) = guard {
+    if let Some(PushGuards {
+        handler: target, ..
+    }) = guard
+    {
         out.emit(43, 0, ZERO, (255, u64::from(target) << 32));
     }
     if out.0.len() > 5 + MAX_OPS * 8 {
